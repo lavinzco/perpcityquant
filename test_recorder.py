@@ -45,3 +45,49 @@ class Tests(unittest.TestCase):
         items.append(dict(ticker="ELON-POSTS", perp_address="B"))
         with self.assertRaises(SystemExit):
             r.resolve("ELON-POSTS", "test")
+
+    @patch("recorder.get")
+    def test_sweeps(self, get):
+        db = sqlite3.connect(":memory:")
+        a, b = ["0x" + digit * 40 for digit in "12"]
+        def page(*addresses, more=False):
+            return [dict(items=[dict(perp_address=x) for x in addresses], has_more=more)]
+
+        def detail(addr, ms):
+            market = dict(perp_address=addr, ema_mark_price="110", ema_index_price="100",
+                          index_price="100", ticker="SAME")
+            body = dict(market=market, live=dict(perp_address=addr, spot_price="120",
+                                                index_price="80", funding_per_day_usd="9.5"))
+            return body, json.dumps(body), {}, ms
+
+        get.side_effect = [page(a), detail(a, 0), page(a, more=True), page(a, b),
+                           detail(a, 60000), detail(b, 120000), page(a, b),
+                           TimeoutError(), detail(b, 180000)]
+        self.assertEqual(r.sweep(db, "test", None), 1)
+        self.assertEqual(r.sweep(db, "test", None), 2)
+        self.assertEqual(r.sweep(db, "test", None), 1)
+        self.assertIn("offset=1", get.call_args_list[3].args[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "all.csv"
+            r.export(db, path, None, 2)
+            with path.open() as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual([row["address"] for row in rows], [a, a, b, b])
+        for row in rows:
+            self.assertEqual(row["log_return_2m"], "")
+            self.assertEqual(row["ema_basis"], "0.1")
+            self.assertEqual(row["basis"], "0.5")
+            self.assertEqual(row["funding_usd_minus_ema_gap"], "-0.5")
+
+    @patch("recorder.get")
+    def test_history(self, get):
+        get.return_value = [dict(items=[dict(ts="t", raw_value=7, origin="chain",
+                                             index_x96=str(3 << 96)), dict(ts="u")],
+                                 has_more=False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "index.csv"
+            r.history("test", "ELON-POSTS", path)
+            with path.open() as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0]["index"], "3")
+        self.assertEqual(rows[1]["index"], "")

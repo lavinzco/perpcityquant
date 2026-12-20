@@ -1,6 +1,7 @@
 """Unit tests for magneto_live.py. Uses local SQLite and mock API; never sends live orders."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -118,6 +119,8 @@ class MagnetoLiveTests(unittest.TestCase):
     def _make_args(self, live: bool = False, **overrides) -> object:
         argv = [
             "--live" if live else "--sim",
+            "--strategy",
+            "noaa",
             "--db",
             str(self.rec_path),
             "--state-db",
@@ -604,6 +607,37 @@ class MagnetoLiveTests(unittest.TestCase):
         self.assertFalse(qa2.ok)
         self.assertIn("exit_liquidity_blocked", qa2.reason)
         store.close()
+
+    # 9. Geomagnetic diurnal-cycle schedule (default strategy): short 01:00-10:00 BJT, long 11:00-24:00 BJT
+    def test_diurnal_cycle_schedule_and_dedup(self) -> None:
+        # 01:05 BJT -> SHORT window with 10:00 BJT deadline
+        t_short = int(datetime(2026, 12, 21, 1, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        cw = ml.evaluate_cycle_window(t_short, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24)
+        self.assertIsNotNone(cw)
+        self.assertEqual(cw.side, -1)
+        self.assertEqual(cw.slot_id, "cycle-2026-12-21-SHORT")
+        self.assertEqual(datetime.fromtimestamp(cw.deadline_ms / 1000, ml.BJT).hour, 10)
+
+        # 10:30 BJT -> transition buffer (no trade)
+        t_buf = int(datetime(2026, 12, 21, 10, 30, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        self.assertIsNone(ml.evaluate_cycle_window(t_buf, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24))
+
+        # 11:05 BJT -> LONG window with 00:00 next day BJT deadline
+        t_long = int(datetime(2026, 12, 21, 11, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        cw_l = ml.evaluate_cycle_window(t_long, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24)
+        self.assertIsNotNone(cw_l)
+        self.assertEqual(cw_l.side, 1)
+        self.assertEqual(cw_l.slot_id, "cycle-2026-12-21-LONG")
+        self.assertEqual(datetime.fromtimestamp(cw_l.deadline_ms / 1000, ml.BJT).day, 22)
+        self.assertEqual(datetime.fromtimestamp(cw_l.deadline_ms / 1000, ml.BJT).hour, 0)
+
+        # 00:30 BJT -> transition buffer (no trade)
+        t_mid = int(datetime(2026, 12, 21, 0, 30, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        self.assertIsNone(ml.evaluate_cycle_window(t_mid, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24))
+
+        # Verify default CLI strategy is 'cycle'
+        default_args = ml.build_parser().parse_args([])
+        self.assertEqual(default_args.strategy, "cycle")
 
 
 if __name__ == "__main__":

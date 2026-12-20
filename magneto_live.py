@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
 import logging
@@ -47,6 +47,50 @@ def utc_day_start_ms(ms: int | None = None) -> int:
         hour=0, minute=0, second=0, microsecond=0
     )
     return int(dt.timestamp() * 1000)
+
+
+BJT = timezone(timedelta(hours=8))
+
+
+@dataclass(frozen=True)
+class CycleWindow:
+    slot_id: str
+    side: int  # 1 = long, -1 = short
+    deadline_ms: int
+    bjt_hour: int
+
+
+def evaluate_cycle_window(
+    ts_ms: int,
+    *,
+    short_start_bjt: int,
+    short_end_bjt: int,
+    long_start_bjt: int,
+    long_end_bjt: int,
+    cycle_sides: str = "both",
+    min_remaining_min: int = 30,
+) -> CycleWindow | None:
+    """Return active geomagnetic diurnal-cycle trading window (Beijing Time, UTC+8) or None."""
+    dt = datetime.fromtimestamp(ts_ms / 1000, BJT)
+    day_str = dt.strftime("%Y-%m-%d")
+    day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def _window_bounds(start_h: int, end_h: int) -> tuple[int, int]:
+        s = day_start + timedelta(hours=start_h)
+        e = day_start + timedelta(hours=end_h)
+        return int(s.timestamp() * 1000), int(e.timestamp() * 1000)
+
+    if cycle_sides in ("both", "short"):
+        s_ms, e_ms = _window_bounds(short_start_bjt, short_end_bjt)
+        if s_ms <= ts_ms < e_ms - min_remaining_min * 60_000:
+            return CycleWindow(slot_id=f"cycle-{day_str}-SHORT", side=-1, deadline_ms=e_ms, bjt_hour=dt.hour)
+
+    if cycle_sides in ("both", "long"):
+        s_ms, e_ms = _window_bounds(long_start_bjt, long_end_bjt)
+        if s_ms <= ts_ms < e_ms - min_remaining_min * 60_000:
+            return CycleWindow(slot_id=f"cycle-{day_str}-LONG", side=1, deadline_ms=e_ms, bjt_hour=dt.hour)
+
+    return None
 
 
 def parse_float(val: Any) -> float | None:
@@ -1152,8 +1196,10 @@ class MagnetoTrader:
         self.last_event_ms = parse_int(store.get_meta("last_event_ms"))
 
     def _default_confirm(self, prompt: str) -> bool:
+        if getattr(self.args, "auto", False):
+            return True
         if not sys.stdin.isatty():
-            self.log.error("Non-interactive terminal: refusing live order without confirmation")
+            self.log.error("Non-interactive terminal without --auto: refusing live order")
             return False
         print("\n" + "=" * 72)
         print(prompt)
@@ -2441,6 +2487,209 @@ class MagnetoTrader:
 
     # -- Main Loop ---------------------------------------------------------
 
+    def _open_sim_cycle(self, cw: CycleWindow, spot: float) -> bool:
+        eff_margin = self._effective_margin_for_daily_budget(self.args.margin)
+        if eff_margin is None:
+            return False
+        is_long = cw.side == 1
+        notional = eff_margin * self.args.leverage
+        fee_bp = self.args.sim_fee_bp
+        impact_bp = self.args.sim_impact_bp
+        fill_price = spot * (1.0 + cw.side * impact_bp / 1e4)
+        est_rt_bp = 2.0 * fee_bp + 2.0 * impact_bp
+        if est_rt_bp > self.args.max_cost_bp:
+            self.log.info("SIM cycle %s rejected: cost %.2fbp > %.2fbp", cw.slot_id, est_rt_bp, self.args.max_cost_bp)
+            return False
+        ikey = f"sim-{cw.slot_id}-{uuid.uuid4().hex[:8]}"
+        self.store.create_intent(
+            idempotency_key=ikey,
+            action="open_taker",
+            mode="sim",
+            signal_id=None,
+            position_id=None,
+            perp_address=self.address,
+            request_payload={"is_long": is_long, "margin": eff_margin, "leverage": self.args.leverage, "slot": cw.slot_id},
+        )
+        sim_pid = f"sim-{cw.slot_id}"
+        self.store.update_intent(ikey, status="succeeded", position_id=sim_pid)
+        opened_t = now_ms()
+        self.store.create_position(
+            mode="sim",
+            position_id=sim_pid,
+            open_idempotency_key=ikey,
+            signal_id=None,
+            event_id=cw.slot_id,
+            is_long=is_long,
+            margin=eff_margin,
+            leverage=self.args.leverage,
+            perp_delta=(notional / fill_price) * cw.side,
+            entry_price=fill_price,
+            open_tx_hash=None,
+            opened_ms=opened_t,
+            deadline_ms=cw.deadline_ms,
+            est_fee_usdc=(notional * fee_bp / 1e4) * 2.0,
+            open_raw={"slot_id": cw.slot_id, "spot": spot},
+        )
+        self.session_trades += 1
+        self.log.info(
+            "SIM CYCLE OPEN %s slot=%s fill=%.4f margin=%.2f lev=%.2fx deadline=%s",
+            "LONG" if is_long else "SHORT",
+            cw.slot_id,
+            fill_price,
+            eff_margin,
+            self.args.leverage,
+            utc_iso(cw.deadline_ms),
+        )
+        return True
+
+    def _open_live_cycle(self, cw: CycleWindow) -> bool:
+        """Open a diurnal-cycle position without NOAA/basis/funding filters; keeps liquidity & cost guards."""
+        assert self.api is not None
+        is_long = cw.side == 1
+        detail = self.api.get_market(self.address)
+        market = detail.get("market") or {}
+        live = detail.get("live") or {}
+        if (market.get("ticker") or "").upper() != TICKER:
+            self.log.warning("LIVE cycle aborted: ticker mismatch")
+            return False
+        spot = parse_float(live.get("spot_price") or live.get("mark_price"))
+        if spot is None or spot <= 0:
+            self.log.warning("LIVE cycle waiting: missing live spot")
+            return False
+
+        budget_margin = self._effective_margin_for_daily_budget(self.args.margin)
+        if budget_margin is None:
+            self.log.info("LIVE cycle skipped: daily exposure budget reached")
+            return False
+
+        eff_margin = budget_margin
+        while True:
+            quote_t = now_ms()
+            qa, eff_margin = self._fit_open_quote(is_long, spot, start_margin=budget_margin)
+            if qa is None:
+                return False
+            self.store.record_quote(None, "live", qa)
+            self.log.info("\n%s", format_quote_summary(qa))
+            if not qa.ok:
+                self.log.warning("LIVE cycle %s waiting/rejected: %s", cw.slot_id, qa.reason)
+                return False
+
+            prompt = (
+                f"LIVE DIURNAL-CYCLE ORDER CONFIRMATION ({TICKER} {self.address})\n"
+                f"Slot: {cw.slot_id} (BJT hour={cw.bjt_hour:02d})\n"
+                f"{format_quote_summary(qa)}\n"
+                f"Auto-exit plan: close at {utc_iso(cw.deadline_ms)} "
+                f"or if unrealized loss >= {self.args.max_loss_usdc:.2f} USDC."
+            )
+            if not self.confirm_fn(prompt):
+                self.log.info("LIVE cycle order cancelled by user for %s.", cw.slot_id)
+                self.store.mark_event_processed(cw.slot_id, now_ms(), now_ms(), "cancelled", "user_cancelled")
+                return False
+
+            if (now_ms() - quote_t) > self.args.quote_ttl_ms:
+                self.log.warning("Confirmation expired (>%dms); re-quoting...", self.args.quote_ttl_ms)
+                continue
+            break
+
+        if not self.reconcile_live():
+            self.log.error("LIVE cycle aborted before send: reconciliation blocked new open")
+            return False
+
+        ikey = f"mag-cycle-{cw.slot_id}-{uuid.uuid4().hex[:10]}"
+        req_payload = {
+            "perp_address": self.address,
+            "is_long": is_long,
+            "margin": eff_margin,
+            "leverage": self.args.leverage,
+            "slippage_pct": self.args.slippage_pct,
+        }
+        self.store.create_intent(
+            idempotency_key=ikey,
+            action="open_taker",
+            mode="live",
+            signal_id=None,
+            position_id=None,
+            perp_address=self.address,
+            request_payload=req_payload,
+        )
+        self.store.update_intent(ikey, status="submitted")
+
+        try:
+            ex = self.api.open_position(
+                self.address, is_long, eff_margin, self.args.leverage, self.args.slippage_pct, ikey
+            )
+        except ApiError as exc:
+            if exc.status in (0, 504):
+                self.store.update_intent(ikey, status="unknown", error=str(exc))
+                self.log.error("LIVE cycle open outcome UNKNOWN (%s) key=%s. Reconciling.", exc, ikey)
+                self.reconcile_live()
+                return False
+            self.store.update_intent(ikey, status="failed", error=str(exc), response=exc.body)
+            self.log.error("LIVE cycle open failed (%s): %s", ikey, exc)
+            return False
+
+        st = ex.get("status", "unknown")
+        pid = str(ex["position_id"]) if ex.get("position_id") is not None else None
+        self.store.update_intent(
+            ikey,
+            status=st,
+            execution_id=parse_int(ex.get("id")),
+            user_op_hash=ex.get("user_op_hash"),
+            tx_hash=ex.get("tx_hash"),
+            position_id=pid,
+            response=ex,
+            error=ex.get("error"),
+        )
+        if st != "succeeded":
+            self.log.error("LIVE cycle open status=%s (id=%s err=%s)", st, ex.get("id"), ex.get("error"))
+            if st in ("pending", "unknown"):
+                self.reconcile_live()
+            return False
+
+        exch_pos = None
+        for _ in range(3):
+            items = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
+            if pid:
+                exch_pos = next((p for p in items if str(p.get("id")) == pid), None)
+            elif len(items) == 1:
+                exch_pos = items[0]
+                pid = str(exch_pos.get("id"))
+            if exch_pos:
+                break
+            time.sleep(1.0)
+
+        entry_price = (decode_x96_price(exch_pos.get("avg_entry_amm_price_x96")) if exch_pos else None) or qa.fill_price
+        perp_delta = (parse_float(exch_pos.get("perp_delta")) if exch_pos else None) or qa.perp_delta
+        opened_t = now_ms()
+        self.store.create_position(
+            mode="live",
+            position_id=pid,
+            open_idempotency_key=ikey,
+            signal_id=None,
+            event_id=cw.slot_id,
+            is_long=is_long,
+            margin=eff_margin,
+            leverage=self.args.leverage,
+            perp_delta=perp_delta,
+            entry_price=entry_price,
+            open_tx_hash=ex.get("tx_hash"),
+            opened_ms=opened_t,
+            deadline_ms=cw.deadline_ms,
+            est_fee_usdc=(qa.opening_fee_usdc or 0.0) * 2.0,
+            open_raw={"slot_id": cw.slot_id, "execution": ex, "position": exch_pos},
+        )
+        self.session_trades += 1
+        self.log.info(
+            "LIVE CYCLE OPENED %s slot=%s pos_id=%s tx=%s entry=%s deadline=%s",
+            "LONG" if is_long else "SHORT",
+            cw.slot_id,
+            pid,
+            ex.get("tx_hash"),
+            entry_price,
+            utc_iso(cw.deadline_ms),
+        )
+        return True
+
     def step(self) -> bool:
         """Run one iteration. Returns False when the loop should stop (e.g. --once completed)."""
         pos = self.store.get_open_position(self.mode)
@@ -2480,7 +2729,37 @@ class MagnetoTrader:
             if not self.reconcile_live():
                 return True
 
-        # Check upstream NOAA poll freshness before trusting new signals.
+        # Strategy 1 (default): Geomagnetic diurnal-cycle schedule (no NOAA/basis/funding filters).
+        if self.args.strategy == "cycle":
+            now_t = now_ms()
+            cw = evaluate_cycle_window(
+                now_t,
+                short_start_bjt=self.args.short_start_bjt,
+                short_end_bjt=self.args.short_end_bjt,
+                long_start_bjt=self.args.long_start_bjt,
+                long_end_bjt=self.args.long_end_bjt,
+                cycle_sides=self.args.cycle_sides,
+            )
+            if cw is None or self.store.is_event_processed(cw.slot_id):
+                return True
+            self.log.info(
+                "Cycle MATCH %s slot=%s bjt_hour=%02d deadline=%s",
+                "LONG" if cw.side == 1 else "SHORT",
+                cw.slot_id,
+                cw.bjt_hour,
+                utc_iso(cw.deadline_ms),
+            )
+            if self.mode == "live":
+                opened = self._open_live_cycle(cw)
+            else:
+                tick = self.reader.latest_tick() if self.reader.db_path.exists() else None
+                spot = tick.spot if tick else 100.0
+                opened = self._open_sim_cycle(cw, spot)
+            if opened:
+                self.store.mark_event_processed(cw.slot_id, now_t, now_t, "accepted", "cycle_opened")
+            return True
+
+        # Strategy 2 (legacy): NOAA lead + basis + funding filter.
         now_t = now_ms()
         last_ok_poll = self.reader.latest_ok_poll_ms()
         if last_ok_poll is None or (now_t - last_ok_poll) > self.args.max_poll_age_ms:
@@ -2549,7 +2828,7 @@ class MagnetoTrader:
         return True
 
     def run_loop(self) -> int:
-        if not self.reader.db_path.exists():
+        if self.args.strategy == "noaa" and not self.reader.db_path.exists():
             self.log.error("Recorder DB not found: %s", self.reader.db_path)
             return 1
 
@@ -2615,7 +2894,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--close-slippage-pct", type=float, default=2.0, help="Close slippage tolerance in percent")
     p.add_argument("--side", choices=["both", "long", "short"], default="both", help="Side for --quote-only")
 
-    p.add_argument("--threshold", type=float, default=0.5, help="NOAA minus index threshold in nT")
+    p.add_argument("--strategy", choices=["cycle", "noaa"], default="cycle", help="Signal strategy: diurnal 'cycle' (default) or legacy 'noaa'")
+    p.add_argument("--cycle-sides", choices=["both", "long", "short"], default="both", help="Allowed sides in cycle strategy")
+    p.add_argument("--short-start-bjt", type=int, default=1, help="Diurnal short open hour in Beijing Time (0-23, default 1 = 01:00 BJT)")
+    p.add_argument("--short-end-bjt", type=int, default=10, help="Diurnal short close hour in Beijing Time (1-24, default 10 = 10:00 BJT)")
+    p.add_argument("--long-start-bjt", type=int, default=11, help="Diurnal long open hour in Beijing Time (0-23, default 11 = 11:00 BJT)")
+    p.add_argument("--long-end-bjt", type=int, default=24, help="Diurnal long close hour in Beijing Time (1-24, default 24 = 00:00 next day BJT)")
+    p.add_argument("--auto", action="store_true", help="Skip interactive YES prompt in --live mode (for unattended overnight runs)")
+
+    p.add_argument("--threshold", type=float, default=0.5, help="NOAA minus index threshold in nT (noaa strategy only)")
     p.add_argument("--hold-sec", type=int, default=300, help="Holding duration in seconds from seen_ms")
     p.add_argument("--max-cost-bp", type=float, default=150.0, help="Max estimated round-trip cost in bp")
     p.add_argument("--max-loss-usdc", type=float, default=2.0, help="Per-trade stop-loss in USDC")
@@ -2666,6 +2953,8 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             parser.error(f"--{name.replace('_', '-')} must be in [0, 100)")
     if args.hold_sec < 10 or args.max_trades < 1 or args.poll_sec <= 0 or args.reduce_interval_sec < 1 or args.reduce_check_sec < 1:
         parser.error("Invalid --hold-sec, --max-trades, --poll-sec, or --reduce-* interval")
+    if not (0 <= args.short_start_bjt < args.short_end_bjt <= 24) or not (0 <= args.long_start_bjt < args.long_end_bjt <= 24):
+        parser.error("Invalid BJT cycle hours: require 0 <= start < end <= 24")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -311,6 +311,44 @@ class MagnetoLiveTests(unittest.TestCase):
         self.assertFalse(qa.ok)
         self.assertIn("cost_too_high", qa.reason)
 
+        # Real Perp City /trade/quote payload format (fee_rate + usd_delta/effective_usd_delta)
+        real_long = {
+            "amt1_limit": "10005398",
+            "effective_fill_price": 67.225189778681,
+            "effective_usd_delta": "-9956857",
+            "exceeds_liquidity": False,
+            "fee_rate": 0.0051,
+            "fill_price": 66.88408096575564,
+            "max_margin": 306.67,
+            "max_notional": 306.67,
+            "max_perp_delta": "4542235",
+            "min_margin": 5.03,
+            "perp_delta": "148112",
+            "price_impact_bound": 0.02,
+            "simulation": "ok",
+            "usd_delta": "-9906335",
+            "would_revert": None,
+        }
+        qa = ml.analyze_quote(
+            real_long,
+            is_long=True, margin=10, leverage=1, slippage_pct=1, spot_price=66.8519499231,
+            max_cost_bp=150, max_loss_usdc=2,
+        )
+        self.assertTrue(qa.ok)
+        self.assertAlmostEqual(qa.entry_fee_bp, 51.0, places=4)
+        self.assertAlmostEqual(qa.opening_fee_usdc, 0.050522, places=6)
+        self.assertAlmostEqual(qa.est_round_trip_bp, 111.6126, places=2)
+
+        # exceeds_liquidity rejected
+        bad_liq = dict(real_long, exceeds_liquidity=True)
+        qa_liq = ml.analyze_quote(
+            bad_liq,
+            is_long=True, margin=10, leverage=1, slippage_pct=1, spot_price=66.8519499231,
+            max_cost_bp=150, max_loss_usdc=2,
+        )
+        self.assertFalse(qa_liq.ok)
+        self.assertEqual(qa_liq.reason, "exceeds_liquidity")
+
     # 4. Open timeout (504/network) that actually filled on-chain -> reconciled into open position
     def test_open_timeout_filled_on_chain_reconciled(self) -> None:
         t = ml.now_ms()

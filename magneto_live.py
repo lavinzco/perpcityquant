@@ -592,12 +592,20 @@ def analyze_quote(
     min_margin = _pick_float(raw, "min_margin")
     max_margin = _pick_float(raw, "max_margin")
     max_notional = _pick_float(raw, "max_notional")
+    exceeds_liquidity = bool(raw.get("exceeds_liquidity"))
     perp_delta = _pick_float(raw, "perp_delta", "size", "units")
     fill_price = _pick_float(raw, "fill_price", "avg_fill_price", "execution_price", "entry_price", "price")
+    effective_fill_price = _pick_float(raw, "effective_fill_price")
     ref_spot = spot_price or _pick_float(raw, "spot_price", "mark_price", "current_price")
 
-    # Extract opening fee in USDC or bps from known or nested shapes.
+    # Extract opening fee in USDC and bps from actual Perp City /trade/quote fields
+    # (fee_rate as decimal fraction, usd_delta & effective_usd_delta in 6-decimal USDC).
     opening_fee_usdc = _pick_float(raw, "opening_fee", "open_fee", "fee_usd", "fee_usdc", "total_fee", "fee")
+    if opening_fee_usdc is None:
+        usd_delta = _pick_float(raw, "usd_delta")
+        eff_usd_delta = _pick_float(raw, "effective_usd_delta")
+        if usd_delta is not None and eff_usd_delta is not None:
+            opening_fee_usdc = abs(eff_usd_delta - usd_delta) / 1e6
     if opening_fee_usdc is None and isinstance(raw.get("fees"), dict):
         fees_obj = raw["fees"]
         opening_fee_usdc = _pick_float(fees_obj, "total", "total_usd", "total_usdc", "opening_fee")
@@ -608,6 +616,12 @@ def analyze_quote(
                 opening_fee_usdc = sum(nums)
 
     entry_fee_bp = _pick_float(raw, "fee_bps", "fee_bp")
+    if entry_fee_bp is None:
+        fee_rate = _pick_float(raw, "fee_rate")
+        if fee_rate is not None:
+            entry_fee_bp = fee_rate * 1e4
+    if entry_fee_bp is None and fill_price is not None and effective_fill_price is not None and fill_price > 0:
+        entry_fee_bp = abs(effective_fill_price / fill_price - 1.0) * 1e4
     if entry_fee_bp is None and opening_fee_usdc is not None and notional > 0:
         entry_fee_bp = (opening_fee_usdc / notional) * 1e4
     elif opening_fee_usdc is None and entry_fee_bp is not None and notional > 0:
@@ -639,6 +653,9 @@ def analyze_quote(
         ok = False
         rv_code = would_revert.get("code") if isinstance(would_revert, dict) else str(would_revert)
         reason = f"would_revert:{rv_code}"
+    elif exceeds_liquidity:
+        ok = False
+        reason = "exceeds_liquidity"
     elif simulation is not None and simulation != "ok":
         ok = False
         reason = f"simulation_{simulation}"

@@ -608,36 +608,45 @@ class MagnetoLiveTests(unittest.TestCase):
         self.assertIn("exit_liquidity_blocked", qa2.reason)
         store.close()
 
-    # 9. Geomagnetic diurnal-cycle schedule (default strategy): short 01:00-10:00 BJT, long 11:00-24:00 BJT
+    # 9. Geomagnetic diurnal-cycle schedule (default: short 23:00-10:00 overnight, long 11:00-22:00 BJT)
     def test_diurnal_cycle_schedule_and_dedup(self) -> None:
-        # 01:05 BJT -> SHORT window with 10:00 BJT deadline
-        t_short = int(datetime(2026, 12, 21, 1, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
-        cw = ml.evaluate_cycle_window(t_short, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24)
-        self.assertIsNotNone(cw)
-        self.assertEqual(cw.side, -1)
-        self.assertEqual(cw.slot_id, "cycle-2026-12-21-SHORT")
-        self.assertEqual(datetime.fromtimestamp(cw.deadline_ms / 1000, ml.BJT).hour, 10)
+        # 23:10 BJT Dec 20 -> SHORT window anchored to Dec 20, deadline 10:00 BJT Dec 21
+        t_short_eve = int(datetime(2026, 12, 20, 23, 10, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        cw1 = ml.evaluate_cycle_window(t_short_eve, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22)
+        self.assertIsNotNone(cw1)
+        self.assertEqual(cw1.side, -1)
+        self.assertEqual(cw1.slot_id, "cycle-2026-12-20-SHORT")
+        dl1 = datetime.fromtimestamp(cw1.deadline_ms / 1000, ml.BJT)
+        self.assertEqual((dl1.day, dl1.hour), (21, 10))
+
+        # 01:05 BJT Dec 21 (after midnight) -> SAME slot_id so it never double-opens!
+        t_short_am = int(datetime(2026, 12, 21, 1, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        cw2 = ml.evaluate_cycle_window(t_short_am, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22)
+        self.assertIsNotNone(cw2)
+        self.assertEqual(cw2.slot_id, "cycle-2026-12-20-SHORT")
+        self.assertEqual(cw2.deadline_ms, cw1.deadline_ms)
 
         # 10:30 BJT -> transition buffer (no trade)
         t_buf = int(datetime(2026, 12, 21, 10, 30, 0, tzinfo=ml.BJT).timestamp() * 1000)
-        self.assertIsNone(ml.evaluate_cycle_window(t_buf, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24))
+        self.assertIsNone(ml.evaluate_cycle_window(t_buf, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22))
 
-        # 11:05 BJT -> LONG window with 00:00 next day BJT deadline
+        # 11:05 BJT -> LONG window with 22:00 BJT deadline
         t_long = int(datetime(2026, 12, 21, 11, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
-        cw_l = ml.evaluate_cycle_window(t_long, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24)
+        cw_l = ml.evaluate_cycle_window(t_long, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22)
         self.assertIsNotNone(cw_l)
         self.assertEqual(cw_l.side, 1)
         self.assertEqual(cw_l.slot_id, "cycle-2026-12-21-LONG")
-        self.assertEqual(datetime.fromtimestamp(cw_l.deadline_ms / 1000, ml.BJT).day, 22)
-        self.assertEqual(datetime.fromtimestamp(cw_l.deadline_ms / 1000, ml.BJT).hour, 0)
+        self.assertEqual(datetime.fromtimestamp(cw_l.deadline_ms / 1000, ml.BJT).hour, 22)
 
-        # 00:30 BJT -> transition buffer (no trade)
-        t_mid = int(datetime(2026, 12, 21, 0, 30, 0, tzinfo=ml.BJT).timestamp() * 1000)
-        self.assertIsNone(ml.evaluate_cycle_window(t_mid, short_start_bjt=1, short_end_bjt=10, long_start_bjt=11, long_end_bjt=24))
+        # 22:30 BJT -> evening transition buffer (no trade)
+        t_eve_buf = int(datetime(2026, 12, 21, 22, 30, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        self.assertIsNone(ml.evaluate_cycle_window(t_eve_buf, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22))
 
-        # Verify default CLI strategy is 'cycle'
+        # Verify default CLI strategy & hours
         default_args = ml.build_parser().parse_args([])
         self.assertEqual(default_args.strategy, "cycle")
+        self.assertEqual((default_args.short_start_bjt, default_args.short_end_bjt), (23, 10))
+        self.assertEqual((default_args.long_start_bjt, default_args.long_end_bjt), (11, 22))
 
 
 if __name__ == "__main__":

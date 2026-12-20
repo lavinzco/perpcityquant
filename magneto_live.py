@@ -70,25 +70,37 @@ def evaluate_cycle_window(
     cycle_sides: str = "both",
     min_remaining_min: int = 30,
 ) -> CycleWindow | None:
-    """Return active geomagnetic diurnal-cycle trading window (Beijing Time, UTC+8) or None."""
+    """Return active geomagnetic diurnal-cycle trading window (Beijing Time, UTC+8) or None.
+
+    Supports both same-day windows (start < end, e.g. 11 -> 22) and overnight wrap-around
+    windows (start > end, e.g. 23 -> 10 next day) with a stable slot_id anchored to start day.
+    """
     dt = datetime.fromtimestamp(ts_ms / 1000, BJT)
-    day_str = dt.strftime("%Y-%m-%d")
     day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    def _window_bounds(start_h: int, end_h: int) -> tuple[int, int]:
-        s = day_start + timedelta(hours=start_h)
-        e = day_start + timedelta(hours=end_h)
-        return int(s.timestamp() * 1000), int(e.timestamp() * 1000)
+    def _active_interval(start_h: int, end_h: int) -> tuple[str, int] | None:
+        # Check window anchored on today and yesterday (handles overnight wrap-around cleanly).
+        for day_offset in (0, -1):
+            anchor = day_start + timedelta(days=day_offset)
+            s = anchor + timedelta(hours=start_h)
+            e = anchor + timedelta(hours=end_h if end_h > start_h else end_h + 24)
+            s_ms = int(s.timestamp() * 1000)
+            e_ms = int(e.timestamp() * 1000)
+            if s_ms <= ts_ms < e_ms - min_remaining_min * 60_000:
+                return anchor.strftime("%Y-%m-%d"), e_ms
+        return None
 
     if cycle_sides in ("both", "short"):
-        s_ms, e_ms = _window_bounds(short_start_bjt, short_end_bjt)
-        if s_ms <= ts_ms < e_ms - min_remaining_min * 60_000:
-            return CycleWindow(slot_id=f"cycle-{day_str}-SHORT", side=-1, deadline_ms=e_ms, bjt_hour=dt.hour)
+        hit = _active_interval(short_start_bjt, short_end_bjt)
+        if hit is not None:
+            anchor_day, e_ms = hit
+            return CycleWindow(slot_id=f"cycle-{anchor_day}-SHORT", side=-1, deadline_ms=e_ms, bjt_hour=dt.hour)
 
     if cycle_sides in ("both", "long"):
-        s_ms, e_ms = _window_bounds(long_start_bjt, long_end_bjt)
-        if s_ms <= ts_ms < e_ms - min_remaining_min * 60_000:
-            return CycleWindow(slot_id=f"cycle-{day_str}-LONG", side=1, deadline_ms=e_ms, bjt_hour=dt.hour)
+        hit = _active_interval(long_start_bjt, long_end_bjt)
+        if hit is not None:
+            anchor_day, e_ms = hit
+            return CycleWindow(slot_id=f"cycle-{anchor_day}-LONG", side=1, deadline_ms=e_ms, bjt_hour=dt.hour)
 
     return None
 
@@ -2896,10 +2908,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--strategy", choices=["cycle", "noaa"], default="cycle", help="Signal strategy: diurnal 'cycle' (default) or legacy 'noaa'")
     p.add_argument("--cycle-sides", choices=["both", "long", "short"], default="both", help="Allowed sides in cycle strategy")
-    p.add_argument("--short-start-bjt", type=int, default=1, help="Diurnal short open hour in Beijing Time (0-23, default 1 = 01:00 BJT)")
-    p.add_argument("--short-end-bjt", type=int, default=10, help="Diurnal short close hour in Beijing Time (1-24, default 10 = 10:00 BJT)")
+    p.add_argument("--short-start-bjt", type=int, default=23, help="Diurnal short open hour in Beijing Time (0-23, default 23 = 23:00 BJT)")
+    p.add_argument("--short-end-bjt", type=int, default=10, help="Diurnal short close hour in Beijing Time (0-24, supports overnight wrap, default 10 = 10:00 BJT)")
     p.add_argument("--long-start-bjt", type=int, default=11, help="Diurnal long open hour in Beijing Time (0-23, default 11 = 11:00 BJT)")
-    p.add_argument("--long-end-bjt", type=int, default=24, help="Diurnal long close hour in Beijing Time (1-24, default 24 = 00:00 next day BJT)")
+    p.add_argument("--long-end-bjt", type=int, default=22, help="Diurnal long close hour in Beijing Time (0-24, default 22 = 22:00 BJT)")
     p.add_argument("--auto", action="store_true", help="Skip interactive YES prompt in --live mode (for unattended overnight runs)")
 
     p.add_argument("--threshold", type=float, default=0.5, help="NOAA minus index threshold in nT (noaa strategy only)")
@@ -2953,8 +2965,11 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             parser.error(f"--{name.replace('_', '-')} must be in [0, 100)")
     if args.hold_sec < 10 or args.max_trades < 1 or args.poll_sec <= 0 or args.reduce_interval_sec < 1 or args.reduce_check_sec < 1:
         parser.error("Invalid --hold-sec, --max-trades, --poll-sec, or --reduce-* interval")
-    if not (0 <= args.short_start_bjt < args.short_end_bjt <= 24) or not (0 <= args.long_start_bjt < args.long_end_bjt <= 24):
-        parser.error("Invalid BJT cycle hours: require 0 <= start < end <= 24")
+    if (
+        not (0 <= args.short_start_bjt <= 23 and 0 <= args.short_end_bjt <= 24 and args.short_start_bjt != args.short_end_bjt)
+        or not (0 <= args.long_start_bjt <= 23 and 0 <= args.long_end_bjt <= 24 and args.long_start_bjt != args.long_end_bjt)
+    ):
+        parser.error("Invalid BJT cycle hours: start in 0..23, end in 0..24, and start != end")
 
 
 def main(argv: list[str] | None = None) -> int:

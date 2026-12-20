@@ -1144,11 +1144,12 @@ class TradeStore:
             params.append(since_ms)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.conn.execute(
-            f"SELECT status, volume_usdc, realized_pnl_usdc, est_fee_usdc FROM positions {where}",
+            f"SELECT status, notional, volume_usdc, realized_pnl_usdc, est_fee_usdc FROM positions {where}",
             params,
         ).fetchall()
         closed = [r for r in rows if r["status"] == "closed"]
         pnls = [r["realized_pnl_usdc"] for r in closed if r["realized_pnl_usdc"] is not None]
+        opened_notional = sum(r["notional"] or 0.0 for r in rows)
         total_vol = sum(r["volume_usdc"] or 0.0 for r in rows)
         realized = sum(pnls)
         wear_per_1k = (-realized / total_vol * 1000.0) if total_vol > 0 else None
@@ -1158,6 +1159,7 @@ class TradeStore:
             "closed": len(closed),
             "wins": sum(1 for x in pnls if x > 0),
             "losses": sum(1 for x in pnls if x < 0),
+            "opened_notional_usdc": round(opened_notional, 2),
             "total_volume_usdc": round(total_vol, 2),
             "realized_pnl_usdc": round(realized, 4),
             "est_fees_usdc": round(sum(r["est_fee_usdc"] or 0.0 for r in rows), 4),
@@ -1560,7 +1562,11 @@ class ElonTrader:
         return True, "ok", spot
 
     def _open_sim(self, signal_id: int, trigger: str, seen_ms: int, tick: MarketTick) -> None:
-        notional = self.args.margin * self.args.leverage
+        eff_margin = self._effective_margin_for_daily_budget(self.args.margin)
+        if eff_margin is None:
+            self.log.info("SIM skipped open: daily exposure budget reached")
+            return
+        notional = eff_margin * self.args.leverage
         fee_bp = self.args.sim_fee_bp
         impact_bp = self.args.sim_impact_bp
         fill_price = tick.spot * (1.0 + impact_bp / 1e4)
@@ -1570,7 +1576,7 @@ class ElonTrader:
             ok=est_rt_bp <= self.args.max_cost_bp,
             reason="ok" if est_rt_bp <= self.args.max_cost_bp else f"cost_too_high:{est_rt_bp:.2f}bp",
             is_long=True,
-            margin=self.args.margin,
+            margin=eff_margin,
             leverage=self.args.leverage,
             notional=notional,
             slippage_pct=self.args.slippage_pct,
@@ -1590,7 +1596,7 @@ class ElonTrader:
             est_round_trip_bp=est_rt_bp,
             est_round_trip_usdc=est_rt_usdc,
             cost_per_1k_vol_usdc=(est_rt_usdc / (2.0 * notional)) * 1000.0,
-            worst_case_loss_usdc=min(self.args.margin, self.args.max_loss_usdc + est_rt_usdc),
+            worst_case_loss_usdc=min(eff_margin, self.args.max_loss_usdc + est_rt_usdc),
             raw={"sim": True, "spot": tick.spot},
         )
         self.store.record_quote(signal_id, "sim", qa)
@@ -1606,7 +1612,7 @@ class ElonTrader:
             signal_id=signal_id,
             position_id=None,
             perp_address=self.address,
-            request_payload={"is_long": True, "margin": self.args.margin, "leverage": self.args.leverage},
+            request_payload={"is_long": True, "margin": eff_margin, "leverage": self.args.leverage},
         )
         sim_pid = f"sim-{signal_id}"
         self.store.update_intent(ikey, status="succeeded", position_id=sim_pid)
@@ -1619,7 +1625,7 @@ class ElonTrader:
             position_id=sim_pid,
             open_idempotency_key=ikey,
             signal_id=signal_id,
-            margin=self.args.margin,
+            margin=eff_margin,
             leverage=self.args.leverage,
             perp_delta=qa.perp_delta,
             entry_price=fill_price,
@@ -1668,10 +1674,25 @@ class ElonTrader:
             return False, f"impact_too_high:{impact_bp:.2f}bp>{self.args.max_exit_impact_bp:.2f}bp", impact_bp, max_notional
         return True, "ok", impact_bp, max_notional
 
-    def _fit_open_quote(self, spot: float | None) -> tuple[QuoteAnalysis | None, float]:
+    def _effective_margin_for_daily_budget(self, base_margin: float) -> float | None:
+        """Clamp margin so today's cumulative opened notional stays within --daily-max-notional."""
+        day = self.store.stats(self.mode, since_ms=utc_day_start_ms())
+        opened = day["opened_notional_usdc"]
+        if opened >= self.args.daily_target_notional:
+            return None
+        rem_notional = self.args.daily_max_notional - opened
+        if rem_notional <= 0:
+            return None
+        max_m = rem_notional / self.args.leverage
+        eff_m = min(base_margin, round(max_m, 2))
+        if eff_m < 5.5:
+            return None
+        return eff_m
+
+    def _fit_open_quote(self, spot: float | None, start_margin: float | None = None) -> tuple[QuoteAnalysis | None, float]:
         """Quote LONG open with auto-shrink to fit both entry and exit liquidity."""
         assert self.api is not None
-        margin = self.args.margin
+        margin = self.args.margin if start_margin is None else start_margin
         lev = self.args.leverage
         for _ in range(3):
             try:
@@ -1733,10 +1754,14 @@ class ElonTrader:
             self.log.info("LIVE pre-open check rejected: %s", fresh_reason)
             return
 
-        eff_margin = self.args.margin
+        budget_margin = self._effective_margin_for_daily_budget(self.args.margin)
+        if budget_margin is None:
+            self.log.info("LIVE skipped open: daily exposure budget reached")
+            return
+        eff_margin = budget_margin
         while True:
             quote_t = now_ms()
-            qa, eff_margin = self._fit_open_quote(spot)
+            qa, eff_margin = self._fit_open_quote(spot, start_margin=budget_margin)
             if qa is None:
                 return
             self.store.record_quote(signal_id, "live", qa)
@@ -2069,6 +2094,21 @@ class ElonTrader:
             self.halted_reason = f"daily_loss_limit:{day['realized_pnl_usdc']:.4f}"
             self.log.error("Daily loss limit reached (%.4f <= -%.2f); stopping.", day["realized_pnl_usdc"], self.args.daily_loss_limit)
             return False
+        if day["opened_notional_usdc"] >= self.args.daily_target_notional:
+            if self.args.continuous:
+                self.log.debug(
+                    "Daily exposure target met (%.2f / %.2f USDC); idling until next UTC day.",
+                    day["opened_notional_usdc"],
+                    self.args.daily_target_notional,
+                )
+                return True
+            self.log.info(
+                "Daily exposure target met (%.2f >= %.2f USDC, cap %.2f USDC); exiting cleanly.",
+                day["opened_notional_usdc"],
+                self.args.daily_target_notional,
+                self.args.daily_max_notional,
+            )
+            return False
 
         if self.mode == "live" and not self.reconcile_live():
             return True
@@ -2212,7 +2252,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-exit-impact-bp", type=float, default=80.0, help="Max acceptable exit-direction impact in bp before opening")
     p.add_argument("--max-loss-usdc", type=float, default=2.0, help="Per-trade stop-loss in USDC")
     p.add_argument("--daily-loss-limit", type=float, default=10.0, help="UTC-day realized loss limit in USDC")
-    p.add_argument("--max-trades", type=int, default=1, help="Max trades per run (default 1 = --once)")
+    p.add_argument("--daily-target-notional", type=float, default=150.0, help="Target UTC-day cumulative opened notional in USDC (e.g. 100-200)")
+    p.add_argument("--daily-max-notional", type=float, default=200.0, help="Hard cap on UTC-day cumulative opened notional in USDC")
+    p.add_argument("--continuous", action="store_true", help="Keep running across UTC days (idle after daily target until next UTC day)")
+    p.add_argument("--max-trades", type=int, default=20, help="Max trades per run (use --once for 1)")
     p.add_argument("--once", action="store_true", help="Cap run to 1 trade")
     p.add_argument("--auto", action="store_true", help="Skip interactive YES prompt in --live mode (use only after --once verification)")
 
@@ -2235,10 +2278,13 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("Invalid --address")
     if args.state_db.resolve() == args.db.resolve():
         parser.error("--state-db must be separate from --db")
-    for name in ("margin", "leverage", "min_basis_bp", "max_cost_bp", "max_exit_impact_bp", "max_loss_usdc", "daily_loss_limit"):
+    for name in ("margin", "leverage", "min_basis_bp", "max_cost_bp", "max_exit_impact_bp", "max_loss_usdc",
+                 "daily_loss_limit", "daily_target_notional", "daily_max_notional"):
         v = getattr(args, name)
         if not math.isfinite(v) or v <= 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and > 0")
+    if args.daily_max_notional < args.daily_target_notional:
+        parser.error("--daily-max-notional must be >= --daily-target-notional")
     for name in ("slippage_pct", "close_slippage_pct"):
         v = getattr(args, name)
         if not math.isfinite(v) or not (0 <= v < 100):

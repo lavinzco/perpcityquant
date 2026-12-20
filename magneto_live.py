@@ -1070,7 +1070,7 @@ class TradeStore:
     def daily_stats(self, mode: str, day_start_ms: int | None = None) -> dict[str, Any]:
         start = utc_day_start_ms() if day_start_ms is None else day_start_ms
         rows = self.conn.execute(
-            "SELECT status, realized_pnl_usdc, est_fee_usdc FROM positions WHERE mode=? AND opened_ms>=?",
+            "SELECT status, notional, realized_pnl_usdc, est_fee_usdc FROM positions WHERE mode=? AND opened_ms>=?",
             (mode, start),
         ).fetchall()
         closed = [r for r in rows if r["status"] == "closed"]
@@ -1080,6 +1080,7 @@ class TradeStore:
             "closed_today": len(closed),
             "wins": sum(1 for x in pnls if x > 0),
             "losses": sum(1 for x in pnls if x < 0),
+            "opened_notional_usdc": round(sum(r["notional"] or 0.0 for r in rows), 2),
             "realized_pnl_usdc": sum(pnls),
             "est_fees_usdc": sum(r["est_fee_usdc"] or 0.0 for r in rows),
         }
@@ -1688,14 +1689,25 @@ class MagnetoTrader:
             utc_iso(deadline),
         )
 
-    def _fit_open_quote(self, is_long: bool, spot: float | None) -> tuple[QuoteAnalysis | None, float]:
+    def _effective_margin_for_daily_budget(self, base_margin: float) -> float | None:
+        day = self.store.daily_stats(self.mode)
+        opened = day["opened_notional_usdc"]
+        if opened >= self.args.daily_target_notional:
+            return None
+        rem_notional = self.args.daily_max_notional - opened
+        if rem_notional <= 0:
+            return None
+        eff_m = min(base_margin, round(rem_notional / self.args.leverage, 2))
+        return eff_m if eff_m >= 5.5 else None
+
+    def _fit_open_quote(self, is_long: bool, spot: float | None, start_margin: float | None = None) -> tuple[QuoteAnalysis | None, float]:
         """Quote open with automatic size shrinking and exit-direction liquidity verification.
 
         Ensures we never open a size larger than current entry OR exit liquidity can absorb.
         Returns (QuoteAnalysis or None, effective_margin).
         """
         assert self.api is not None
-        margin = self.args.margin
+        margin = self.args.margin if start_margin is None else start_margin
         lev = self.args.leverage
 
         for _attempt in range(3):
@@ -1777,10 +1789,14 @@ class MagnetoTrader:
             return
 
         # Quote loop (re-quotes if confirmation takes longer than quote_ttl_ms).
-        eff_margin = self.args.margin
+        budget_margin = self._effective_margin_for_daily_budget(self.args.margin)
+        if budget_margin is None:
+            self.log.info("LIVE skipped open: daily exposure budget reached")
+            return
+        eff_margin = budget_margin
         while True:
             quote_t = now_ms()
-            qa, eff_margin = self._fit_open_quote(is_long, spot)
+            qa, eff_margin = self._fit_open_quote(is_long, spot, start_margin=budget_margin)
             if qa is None:
                 return
             self.store.record_quote(signal_id, "live", qa)
@@ -2447,11 +2463,17 @@ class MagnetoTrader:
             self.log.error("Trading halted (%s); waiting/exiting.", self.halted_reason)
             return False
 
-        # Daily loss limit check.
+        # Daily loss limit & daily exposure target check.
         day = self.store.daily_stats(self.mode)
         if day["realized_pnl_usdc"] <= -self.args.daily_loss_limit:
             self.halted_reason = f"daily_loss_limit:{day['realized_pnl_usdc']:.4f}"
             self.log.error("Daily loss limit reached (%.4f <= -%.2f); stopping.", day["realized_pnl_usdc"], self.args.daily_loss_limit)
+            return False
+        if day["opened_notional_usdc"] >= self.args.daily_target_notional:
+            if self.args.continuous:
+                self.log.debug("Daily exposure target met (%.2f / %.2f USDC); idling until next UTC day.", day["opened_notional_usdc"], self.args.daily_target_notional)
+                return True
+            self.log.info("Daily exposure target met (%.2f >= %.2f USDC); exiting cleanly.", day["opened_notional_usdc"], self.args.daily_target_notional)
             return False
 
         if self.mode == "live":
@@ -2598,6 +2620,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cost-bp", type=float, default=150.0, help="Max estimated round-trip cost in bp")
     p.add_argument("--max-loss-usdc", type=float, default=2.0, help="Per-trade stop-loss in USDC")
     p.add_argument("--daily-loss-limit", type=float, default=5.0, help="Max UTC-day realized loss in USDC")
+    p.add_argument("--daily-target-notional", type=float, default=150.0, help="Target UTC-day cumulative opened notional in USDC (e.g. 100-200)")
+    p.add_argument("--daily-max-notional", type=float, default=200.0, help="Hard cap on UTC-day cumulative opened notional in USDC")
+    p.add_argument("--continuous", action="store_true", help="Keep running across UTC days (idle after daily target until next UTC day)")
     p.add_argument("--max-trades", type=int, default=1, help="Max trades per run (default 1 = --once)")
     p.add_argument("--once", action="store_true", help="Explicitly cap run to 1 trade (same as --max-trades 1)")
 
@@ -2628,10 +2653,13 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     if args.state_db.resolve() == args.db.resolve():
         parser.error("--state-db must be separate from --db")
     for name in ("margin", "leverage", "threshold", "max_cost_bp", "max_loss_usdc", "daily_loss_limit",
+                 "daily_target_notional", "daily_max_notional",
                  "reduce_slice_usdc", "max_exit_impact_bp", "reduce_min_notional"):
         v = getattr(args, name)
         if not math.isfinite(v) or v <= 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and > 0")
+    if args.daily_max_notional < args.daily_target_notional:
+        parser.error("--daily-max-notional must be >= --daily-target-notional")
     for name in ("slippage_pct", "close_slippage_pct"):
         v = getattr(args, name)
         if not math.isfinite(v) or not (0 <= v < 100):

@@ -346,6 +346,46 @@ class ElonLiveTests(unittest.TestCase):
         self.assertAlmostEqual(eff_m, 10.5, places=2)
         store.close()
 
+    def test_daily_notional_target_and_clamping(self) -> None:
+        t = el.now_ms()
+        args = self._make_args(
+            live=False,
+            margin=20.0,
+            leverage=2.0,  # 40 USDC per trade
+            daily_target_notional=100.0,
+            daily_max_notional=120.0,
+            max_trades=10,
+            continuous=False,
+        )
+        store = el.TradeStore(self.state_path)
+        reader = el.RecorderReader(self.rec_path, el.DEFAULT_ADDRESS)
+        trader = el.ElonTrader(args, None, reader, store, self.logger)
+
+        # Simulate 95 USDC already opened today -> remaining to max (120) is 25 USDC -> margin clamped to 12.5 USDC!
+        store.create_position(
+            mode="sim", trigger="post", position_id="p1", open_idempotency_key="k1",
+            signal_id=1, margin=47.5, leverage=2.0, perp_delta=0.3, entry_price=300.0,
+            open_tx_hash=None, opened_ms=t, min_exit_ms=t, deadline_ms=t, est_fee_usdc=0.1,
+        )
+        store.mark_position_closed(1, close_reason="test", exit_price=300.0, close_tx_hash=None, realized_pnl_usdc=0.0)
+        eff_m = trader._effective_margin_for_daily_budget(20.0)
+        self.assertAlmostEqual(eff_m, 12.5, places=2)
+
+        # Add another 25 USDC -> total 120 >= target 100 -> budget returns None and step() exits cleanly (returns False)
+        store.create_position(
+            mode="sim", trigger="post", position_id="p2", open_idempotency_key="k2",
+            signal_id=2, margin=12.5, leverage=2.0, perp_delta=0.1, entry_price=300.0,
+            open_tx_hash=None, opened_ms=t, min_exit_ms=t, deadline_ms=t, est_fee_usdc=0.1,
+        )
+        store.mark_position_closed(2, close_reason="test", exit_price=300.0, close_tx_hash=None, realized_pnl_usdc=0.0)
+        self.assertIsNone(trader._effective_margin_for_daily_budget(20.0))
+        args.cooldown_sec = 0
+        self.assertFalse(trader.step())
+        # With --continuous, step() returns True (idles until next UTC day) instead of exiting
+        args.continuous = True
+        self.assertTrue(trader.step())
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

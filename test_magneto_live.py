@@ -575,6 +575,36 @@ class MagnetoLiveTests(unittest.TestCase):
         api.close_position.assert_called_once()
         store.close()
 
+    # 8. Open auto-shrink and exit-liquidity guard
+    def test_open_auto_shrink_and_exit_liquidity_guard(self) -> None:
+        api = self._mock_api(spot=67.0, idx=68.0, rate=-0.01)
+        args = self._make_args(live=True, margin=50.0, leverage=1.0, max_cost_bp=150.0, max_exit_impact_bp=80.0)
+        store = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store, self.logger)
+
+        # Requested 50 USDC exceeds entry max_margin (20 USDC) -> auto-shrinks to 14.0 USDC, then exit probe passes!
+        api.quote_open.side_effect = [
+            {"simulation": "reverted", "would_revert": {"code": "price_impact_too_high"}, "exceeds_liquidity": True, "min_margin": 5.03, "max_margin": 20.0},
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fee_rate": 0.0051, "fill_price": 67.05, "min_margin": 5.03, "max_margin": 20.0},
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fee_rate": 0.0051, "fill_price": 66.95, "max_notional": 20.0},
+        ]
+        qa, eff_m = trader._fit_open_quote(True, 67.0)
+        self.assertIsNotNone(qa)
+        self.assertTrue(qa.ok)
+        self.assertAlmostEqual(eff_m, 14.0, places=2)
+
+        # Entry ok, but exit direction is completely illiquid -> refuses to open so we don't get trapped!
+        api.quote_open.side_effect = [
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fee_rate": 0.0051, "fill_price": 67.05, "min_margin": 5.03, "max_margin": 100.0},
+            {"simulation": "reverted", "would_revert": {"code": "price_impact_too_high"}, "exceeds_liquidity": True, "max_notional": 4.0},
+        ]
+        qa2, _ = trader._fit_open_quote(True, 67.0)
+        self.assertIsNotNone(qa2)
+        self.assertFalse(qa2.ok)
+        self.assertIn("exit_liquidity_blocked", qa2.reason)
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

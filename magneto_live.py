@@ -1688,6 +1688,86 @@ class MagnetoTrader:
             utc_iso(deadline),
         )
 
+    def _fit_open_quote(self, is_long: bool, spot: float | None) -> tuple[QuoteAnalysis | None, float]:
+        """Quote open with automatic size shrinking and exit-direction liquidity verification.
+
+        Ensures we never open a size larger than current entry OR exit liquidity can absorb.
+        Returns (QuoteAnalysis or None, effective_margin).
+        """
+        assert self.api is not None
+        margin = self.args.margin
+        lev = self.args.leverage
+
+        for _attempt in range(3):
+            try:
+                raw_quote = self.api.quote_open(self.address, is_long, margin, lev, self.args.slippage_pct)
+            except ApiError as exc:
+                self.log.warning("LIVE quote API error: %s", exc)
+                return None, margin
+
+            qa = analyze_quote(
+                raw_quote,
+                is_long=is_long,
+                margin=margin,
+                leverage=lev,
+                slippage_pct=self.args.slippage_pct,
+                spot_price=spot,
+                max_cost_bp=self.args.max_cost_bp,
+                max_loss_usdc=self.args.max_loss_usdc,
+            )
+
+            min_m = max((qa.min_margin or 5.05) * 1.05, 5.5)
+            # 1. If entry quote rejected due to liquidity/impact/max size, try shrinking margin.
+            if not qa.ok:
+                cap_m = qa.max_margin
+                if cap_m is None and qa.max_notional is not None and lev > 0:
+                    cap_m = qa.max_notional / lev
+                if cap_m is not None and cap_m * 0.7 >= min_m and margin > cap_m * 0.7:
+                    new_m = round(cap_m * 0.7, 2)
+                    self.log.info(
+                        "LIVE open auto-shrink: margin %.2f -> %.2f USDC (reason=%s, max_margin=%.2f)",
+                        margin,
+                        new_m,
+                        qa.reason,
+                        cap_m,
+                    )
+                    margin = new_m
+                    continue
+                return qa, margin
+
+            # 2. Verify exit-direction liquidity BEFORE opening so we don't get trapped!
+            ref_spot = spot or qa.spot_price or qa.fill_price or 0.0
+            if ref_spot > 0:
+                exit_ok, exit_reason, exit_imp, exit_max_notional = self._probe_exit_liquidity(
+                    is_long, margin * lev, ref_spot
+                )
+                if not exit_ok:
+                    if exit_max_notional is not None and lev > 0:
+                        exit_cap_m = round((exit_max_notional * 0.7) / lev, 2)
+                        if exit_cap_m >= min_m and margin > exit_cap_m:
+                            self.log.info(
+                                "LIVE open auto-shrink for exit liquidity: margin %.2f -> %.2f USDC (%s, exit_max_notional=%.2f)",
+                                margin,
+                                exit_cap_m,
+                                exit_reason,
+                                exit_max_notional,
+                            )
+                            margin = exit_cap_m
+                            continue
+                    qa.ok = False
+                    qa.reason = f"exit_liquidity_blocked:{exit_reason}"
+                    self.log.warning(
+                        "LIVE open rejected: exit liquidity check failed (%s, exit_impact=%s bp, exit_max_notional=%s)",
+                        exit_reason,
+                        f"{exit_imp:.2f}" if exit_imp is not None else "n/a",
+                        f"{exit_max_notional:.2f}" if exit_max_notional is not None else "n/a",
+                    )
+                    return qa, margin
+
+            return qa, margin
+
+        return None, margin
+
     def _open_live(self, signal_id: int, obs: NoaaObs, side: int) -> None:
         assert self.api is not None
         is_long = side == 1
@@ -1697,30 +1777,12 @@ class MagnetoTrader:
             return
 
         # Quote loop (re-quotes if confirmation takes longer than quote_ttl_ms).
+        eff_margin = self.args.margin
         while True:
             quote_t = now_ms()
-            try:
-                raw_quote = self.api.quote_open(
-                    self.address,
-                    is_long,
-                    self.args.margin,
-                    self.args.leverage,
-                    self.args.slippage_pct,
-                )
-            except ApiError as exc:
-                self.log.warning("LIVE quote API error: %s", exc)
+            qa, eff_margin = self._fit_open_quote(is_long, spot)
+            if qa is None:
                 return
-
-            qa = analyze_quote(
-                raw_quote,
-                is_long=is_long,
-                margin=self.args.margin,
-                leverage=self.args.leverage,
-                slippage_pct=self.args.slippage_pct,
-                spot_price=spot,
-                max_cost_bp=self.args.max_cost_bp,
-                max_loss_usdc=self.args.max_loss_usdc,
-            )
             self.store.record_quote(signal_id, "live", qa)
             self.log.info("\n%s", format_quote_summary(qa))
             if not qa.ok:
@@ -1757,7 +1819,7 @@ class MagnetoTrader:
         req_payload = {
             "perp_address": self.address,
             "is_long": is_long,
-            "margin": self.args.margin,
+            "margin": eff_margin,
             "leverage": self.args.leverage,
             "slippage_pct": self.args.slippage_pct,
         }
@@ -1777,7 +1839,7 @@ class MagnetoTrader:
             ex = self.api.open_position(
                 self.address,
                 is_long,
-                self.args.margin,
+                eff_margin,
                 self.args.leverage,
                 self.args.slippage_pct,
                 ikey,
@@ -1842,7 +1904,7 @@ class MagnetoTrader:
             signal_id=signal_id,
             event_id=obs.event_id,
             is_long=is_long,
-            margin=self.args.margin,
+            margin=eff_margin,
             leverage=self.args.leverage,
             perp_delta=perp_delta,
             entry_price=entry_price,

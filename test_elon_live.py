@@ -326,6 +326,26 @@ class ElonLiveTests(unittest.TestCase):
         self.assertIn("close_failed:55", trader.halted_reason)
         store.close()
 
+    def test_open_auto_shrink_for_exit_liquidity(self) -> None:
+        api = self._mock_api(spot=300.0, idx=305.0, rate=-0.02)
+        args = self._make_args(live=True, margin=30.0, leverage=2.0, max_cost_bp=150.0, max_exit_impact_bp=80.0)
+        store = el.TradeStore(self.state_path)
+        reader = el.RecorderReader(self.rec_path, el.DEFAULT_ADDRESS)
+        trader = el.ElonTrader(args, api, reader, store, self.logger)
+
+        # Entry 60 USDC ok, but exit SHORT max_notional is only 30 USDC -> shrinks margin to 30*0.7/2 = 10.5 USDC!
+        api.quote_open.side_effect = [
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fee_rate": 0.0051, "fill_price": 300.2, "min_margin": 5.06, "max_margin": 100.0},
+            {"simulation": "reverted", "would_revert": {"code": "price_impact_too_high"}, "exceeds_liquidity": True, "max_notional": 30.0},
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fee_rate": 0.0051, "fill_price": 300.1, "min_margin": 5.06, "max_margin": 100.0},
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fee_rate": 0.0051, "fill_price": 299.8, "max_notional": 30.0},
+        ]
+        qa, eff_m = trader._fit_open_quote(300.0)
+        self.assertIsNotNone(qa)
+        self.assertTrue(qa.ok)
+        self.assertAlmostEqual(eff_m, 10.5, places=2)
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

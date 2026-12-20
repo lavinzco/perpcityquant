@@ -1641,6 +1641,91 @@ class ElonTrader:
             utc_iso(deadline),
         )
 
+    def _probe_exit_liquidity(
+        self, probe_notional: float, spot: float
+    ) -> tuple[bool, str, float | None, float | None]:
+        """Probe SHORT (exit) liquidity via POST /trade/quote before opening a LONG."""
+        assert self.api is not None
+        query_notional = max(probe_notional, 6.0)
+        try:
+            raw = self.api.quote_open(self.address, False, query_notional, 1.0, self.args.close_slippage_pct)
+        except ApiError as exc:
+            return False, f"quote_error:{exc.code}", None, None
+        max_notional = _pick_float(raw, "max_notional")
+        exceeds_liq = bool(raw.get("exceeds_liquidity"))
+        would_revert = raw.get("would_revert")
+        sim = raw.get("simulation")
+        fill_price = _pick_float(raw, "fill_price", "avg_fill_price", "execution_price")
+        impact_bp = (-(fill_price / spot - 1.0) * 1e4) if (fill_price is not None and spot > 0) else None
+        if exceeds_liq:
+            return False, "exceeds_liquidity", impact_bp, max_notional
+        if would_revert:
+            rv = would_revert.get("code") if isinstance(would_revert, dict) else str(would_revert)
+            return False, f"would_revert:{rv}", impact_bp, max_notional
+        if sim is not None and sim != "ok":
+            return False, f"simulation_{sim}", impact_bp, max_notional
+        if impact_bp is not None and impact_bp > self.args.max_exit_impact_bp:
+            return False, f"impact_too_high:{impact_bp:.2f}bp>{self.args.max_exit_impact_bp:.2f}bp", impact_bp, max_notional
+        return True, "ok", impact_bp, max_notional
+
+    def _fit_open_quote(self, spot: float | None) -> tuple[QuoteAnalysis | None, float]:
+        """Quote LONG open with auto-shrink to fit both entry and exit liquidity."""
+        assert self.api is not None
+        margin = self.args.margin
+        lev = self.args.leverage
+        for _ in range(3):
+            try:
+                raw_quote = self.api.quote_open(self.address, True, margin, lev, self.args.slippage_pct)
+            except ApiError as exc:
+                self.log.warning("LIVE quote API error: %s", exc)
+                return None, margin
+            qa = analyze_quote(
+                raw_quote,
+                is_long=True,
+                margin=margin,
+                leverage=lev,
+                slippage_pct=self.args.slippage_pct,
+                spot_price=spot,
+                max_cost_bp=self.args.max_cost_bp,
+                max_loss_usdc=self.args.max_loss_usdc,
+            )
+            min_m = max((qa.min_margin or 5.06) * 1.05, 5.5)
+            if not qa.ok:
+                cap_m = qa.max_margin if qa.max_margin is not None else (qa.max_notional / lev if qa.max_notional and lev > 0 else None)
+                if cap_m is not None and cap_m * 0.7 >= min_m and margin > cap_m * 0.7:
+                    new_m = round(cap_m * 0.7, 2)
+                    self.log.info("LIVE open auto-shrink: margin %.2f -> %.2f USDC (%s)", margin, new_m, qa.reason)
+                    margin = new_m
+                    continue
+                return qa, margin
+
+            ref_spot = spot or qa.spot_price or qa.fill_price or 0.0
+            if ref_spot > 0:
+                exit_ok, exit_reason, exit_imp, exit_max_notional = self._probe_exit_liquidity(margin * lev, ref_spot)
+                if not exit_ok:
+                    if exit_max_notional is not None and lev > 0:
+                        exit_cap_m = round((exit_max_notional * 0.7) / lev, 2)
+                        if exit_cap_m >= min_m and margin > exit_cap_m:
+                            self.log.info(
+                                "LIVE open auto-shrink for exit liquidity: margin %.2f -> %.2f USDC (%s, exit_max_notional=%.2f)",
+                                margin,
+                                exit_cap_m,
+                                exit_reason,
+                                exit_max_notional,
+                            )
+                            margin = exit_cap_m
+                            continue
+                    qa.ok = False
+                    qa.reason = f"exit_liquidity_blocked:{exit_reason}"
+                    self.log.warning(
+                        "LIVE open rejected: exit liquidity check failed (%s, exit_impact=%s bp)",
+                        exit_reason,
+                        f"{exit_imp:.2f}" if exit_imp is not None else "n/a",
+                    )
+                    return qa, margin
+            return qa, margin
+        return None, margin
+
     def _open_live(self, signal_id: int, dec: SignalDecision, seen_ms: int) -> None:
         assert self.api is not None
         ok_fresh, fresh_reason, spot = self._pre_open_live_check(dec)
@@ -1648,26 +1733,12 @@ class ElonTrader:
             self.log.info("LIVE pre-open check rejected: %s", fresh_reason)
             return
 
+        eff_margin = self.args.margin
         while True:
             quote_t = now_ms()
-            try:
-                raw_quote = self.api.quote_open(
-                    self.address, True, self.args.margin, self.args.leverage, self.args.slippage_pct
-                )
-            except ApiError as exc:
-                self.log.warning("LIVE quote API error: %s", exc)
+            qa, eff_margin = self._fit_open_quote(spot)
+            if qa is None:
                 return
-
-            qa = analyze_quote(
-                raw_quote,
-                is_long=True,
-                margin=self.args.margin,
-                leverage=self.args.leverage,
-                slippage_pct=self.args.slippage_pct,
-                spot_price=spot,
-                max_cost_bp=self.args.max_cost_bp,
-                max_loss_usdc=self.args.max_loss_usdc,
-            )
             self.store.record_quote(signal_id, "live", qa)
             self.log.info("\n%s", format_quote_summary(qa))
             if not qa.ok:
@@ -1702,7 +1773,7 @@ class ElonTrader:
         req_payload = {
             "perp_address": self.address,
             "is_long": True,
-            "margin": self.args.margin,
+            "margin": eff_margin,
             "leverage": self.args.leverage,
             "slippage_pct": self.args.slippage_pct,
         }
@@ -1719,7 +1790,7 @@ class ElonTrader:
 
         try:
             ex = self.api.open_position(
-                self.address, True, self.args.margin, self.args.leverage, self.args.slippage_pct, ikey
+                self.address, True, eff_margin, self.args.leverage, self.args.slippage_pct, ikey
             )
         except ApiError as exc:
             if exc.status in (0, 504):
@@ -1772,7 +1843,7 @@ class ElonTrader:
             position_id=pid,
             open_idempotency_key=ikey,
             signal_id=signal_id,
-            margin=self.args.margin,
+            margin=eff_margin,
             leverage=self.args.leverage,
             perp_delta=perp_delta,
             entry_price=entry_price,
@@ -2138,6 +2209,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-exit-on-funding-flip", action="store_false", dest="exit_on_funding_flip")
 
     p.add_argument("--max-cost-bp", type=float, default=150.0, help="Max estimated round-trip cost in bp")
+    p.add_argument("--max-exit-impact-bp", type=float, default=80.0, help="Max acceptable exit-direction impact in bp before opening")
     p.add_argument("--max-loss-usdc", type=float, default=2.0, help="Per-trade stop-loss in USDC")
     p.add_argument("--daily-loss-limit", type=float, default=10.0, help="UTC-day realized loss limit in USDC")
     p.add_argument("--max-trades", type=int, default=1, help="Max trades per run (default 1 = --once)")
@@ -2163,7 +2235,7 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("Invalid --address")
     if args.state_db.resolve() == args.db.resolve():
         parser.error("--state-db must be separate from --db")
-    for name in ("margin", "leverage", "min_basis_bp", "max_cost_bp", "max_loss_usdc", "daily_loss_limit"):
+    for name in ("margin", "leverage", "min_basis_bp", "max_cost_bp", "max_exit_impact_bp", "max_loss_usdc", "daily_loss_limit"):
         v = getattr(args, name)
         if not math.isfinite(v) or v <= 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and > 0")

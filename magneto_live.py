@@ -281,6 +281,26 @@ class BotApiClient:
             "POST", "/trade/close", body=payload, idempotency_key=idempotency_key, retry_429=False
         )
 
+    def adjust_position(
+        self,
+        perp_address: str,
+        position_id: str | int,
+        perp_delta: int,
+        slippage_pct: float,
+        idempotency_key: str,
+        margin_delta: float = 0.0,
+    ) -> dict[str, Any]:
+        payload = {
+            "perp_address": perp_address,
+            "position_id": str(position_id),
+            "margin_delta": float(margin_delta),
+            "perp_delta": str(int(perp_delta)),
+            "slippage_pct": float(slippage_pct),
+        }
+        return self._request(
+            "POST", "/trade/adjust", body=payload, idempotency_key=idempotency_key, retry_429=False
+        )
+
 
 # ---------------------------------------------------------------------------
 # Read-only Recorder DB Reader (perpcity.sqlite, URI mode=ro, short queries)
@@ -2051,6 +2071,296 @@ class MagnetoTrader:
             self._finalize_closed_live_position(local_pos, ex, close_reason="manual_close")
         return 0 if ex.get("status") == "succeeded" else 1
 
+    # -- Liquidity-Aware Slow Reduction (TWAP / Partial Adjust + Close) ----
+
+    def _probe_exit_liquidity(
+        self, pos_is_long: bool, probe_notional: float, spot: float
+    ) -> tuple[bool, str, float | None, float | None]:
+        """Probe exit liquidity in the opposite direction via POST /trade/quote.
+
+        Returns (can_trade, reason, impact_bp, max_notional).
+        """
+        assert self.api is not None
+        # Quote requires margin >= min_margin (~5.03 USDC); clamp probe notional to >= 6 USDC.
+        query_notional = max(probe_notional, 6.0)
+        exit_is_long = not pos_is_long
+        try:
+            raw = self.api.quote_open(
+                self.address,
+                exit_is_long,
+                query_notional,
+                1.0,
+                self.args.close_slippage_pct,
+            )
+        except ApiError as exc:
+            return False, f"quote_error:{exc.code}", None, None
+
+        max_notional = _pick_float(raw, "max_notional")
+        exceeds_liq = bool(raw.get("exceeds_liquidity"))
+        would_revert = raw.get("would_revert")
+        sim = raw.get("simulation")
+        fill_price = _pick_float(raw, "fill_price", "avg_fill_price", "execution_price")
+        impact_bp: float | None = None
+        if fill_price is not None and spot > 0:
+            side = 1 if exit_is_long else -1
+            impact_bp = side * (fill_price / spot - 1.0) * 1e4
+
+        if exceeds_liq:
+            return False, "exceeds_liquidity", impact_bp, max_notional
+        if would_revert:
+            rv = would_revert.get("code") if isinstance(would_revert, dict) else str(would_revert)
+            return False, f"would_revert:{rv}", impact_bp, max_notional
+        if sim is not None and sim != "ok":
+            return False, f"simulation_{sim}", impact_bp, max_notional
+        if impact_bp is not None and impact_bp > self.args.max_exit_impact_bp:
+            return False, f"impact_too_high:{impact_bp:.2f}bp>{self.args.max_exit_impact_bp:.2f}bp", impact_bp, max_notional
+        return True, "ok", impact_bp, max_notional
+
+    @staticmethod
+    def _position_notional_and_raw_delta(pos: dict[str, Any], spot: float) -> tuple[float, int, float]:
+        """Return (remaining_notional_usdc, raw_6dec_perp_delta, human_perp_delta)."""
+        pd = parse_float(pos.get("perp_delta"))
+        if pd is None or pd == 0 or spot <= 0:
+            return 0.0, 0, 0.0
+        usd_delta = parse_float(pos.get("usd_delta"))
+        # Auto-detect if PositionResponse.perp_delta is human units (standard) or raw 6-decimal units.
+        is_raw = False
+        if usd_delta is not None and abs(usd_delta) > 0:
+            if (abs(pd) * spot) / abs(usd_delta) > 100_000:
+                is_raw = True
+        if is_raw:
+            raw_delta = int(round(pd))
+            human_delta = raw_delta / 1e6
+        else:
+            human_delta = pd
+            raw_delta = int(round(pd * 1e6))
+        return abs(human_delta) * spot, raw_delta, human_delta
+
+    def reduce_step(self, target_ids: list[str] | None) -> tuple[str, int]:
+        """Run one liquidity-check + optional single slice reduce/close.
+
+        Returns (status, wait_seconds) where status in {'done', 'reduced', 'closed', 'waiting', 'halted'}.
+        """
+        assert self.api is not None
+        detail = self.api.get_market(self.address)
+        live = detail.get("live") or {}
+        spot = parse_float(live.get("spot_price") or live.get("mark_price"))
+        if spot is None or spot <= 0:
+            self.log.warning("Reduce: missing live spot price; waiting %ds", self.args.reduce_check_sec)
+            return "waiting", self.args.reduce_check_sec
+
+        items = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
+        candidates = []
+        for p in items:
+            pid = str(p.get("id"))
+            if target_ids is not None and pid not in target_ids:
+                continue
+            if p.get("is_maker"):
+                self.log.warning("Reduce: skipping maker/LP position id=%s (adjust only supports taker)", pid)
+                continue
+            candidates.append(p)
+
+        if not candidates:
+            self.log.info("Reduce: all target taker positions are closed!")
+            return "done", 0
+
+        pos = candidates[0]
+        pid = str(pos.get("id"))
+        is_long = bool(pos.get("is_long"))
+        rem_notional, raw_delta, human_delta = self._position_notional_and_raw_delta(pos, spot)
+        if rem_notional <= 0 or raw_delta == 0:
+            self.log.warning("Reduce: pos=%s has zero/unknown perp_delta; waiting", pid)
+            return "waiting", self.args.reduce_check_sec
+
+        # Decide whether to attempt full close or partial reduce slice.
+        want_full_close = rem_notional <= max(self.args.reduce_min_notional, self.args.reduce_slice_usdc * 1.25)
+        probe_size = rem_notional if want_full_close else min(self.args.reduce_slice_usdc, rem_notional)
+
+        can_trade, reason, impact_bp, max_notional = self._probe_exit_liquidity(is_long, probe_size, spot)
+        # If desired slice failed only because it's too big for current liquidity, try dynamically shrinking to 70% of max_notional!
+        if not can_trade and max_notional is not None and max_notional >= 8.0 and probe_size > max_notional * 0.7:
+            shrunk = max(6.0, round(max_notional * 0.7, 2))
+            self.log.info(
+                "Reduce pos=%s: %.2f USDC blocked (%s), retrying smaller slice %.2f USDC (max_notional=%.2f)",
+                pid,
+                probe_size,
+                reason,
+                shrunk,
+                max_notional,
+            )
+            want_full_close = False
+            probe_size = shrunk
+            can_trade, reason, impact_bp, max_notional = self._probe_exit_liquidity(is_long, probe_size, spot)
+
+        if not can_trade:
+            self.log.info(
+                "Reduce WAIT pos=%s (%s rem=%.2f USDC): exit liquidity unavailable (%s, impact=%s bp, max_notional=%s). Retry in %ds.",
+                pid,
+                "LONG" if is_long else "SHORT",
+                rem_notional,
+                reason,
+                f"{impact_bp:.2f}" if impact_bp is not None else "n/a",
+                f"{max_notional:.2f}" if max_notional is not None else "n/a",
+                self.args.reduce_check_sec,
+            )
+            return "waiting", self.args.reduce_check_sec
+
+        # Avoid leaving dust below ~8 USDC after partial reduce: either shrink slice or do full close if it fits.
+        if not want_full_close and (rem_notional - probe_size) < 8.0:
+            if max_notional is None or rem_notional <= max_notional * 0.9:
+                ok_full, _, full_imp, _ = self._probe_exit_liquidity(is_long, rem_notional, spot)
+                if ok_full:
+                    want_full_close = True
+                    impact_bp = full_imp
+            if not want_full_close:
+                probe_size = max(6.0, rem_notional - 8.5)
+
+        if want_full_close:
+            self.log.info(
+                "Reduce CLOSE pos=%s (%s rem=%.2f USDC, impact=%s bp, dry_run=%s)",
+                pid,
+                "LONG" if is_long else "SHORT",
+                rem_notional,
+                f"{impact_bp:.2f}" if impact_bp is not None else "n/a",
+                self.args.dry_run,
+            )
+            if self.args.dry_run:
+                return "closed", self.args.reduce_interval_sec
+            ikey = f"mag-redclose-{pid}-{uuid.uuid4().hex[:10]}"
+            self.store.create_intent(
+                idempotency_key=ikey,
+                action="close",
+                mode="reduce",
+                signal_id=None,
+                position_id=pid,
+                perp_address=self.address,
+                request_payload={"perp_address": self.address, "position_id": pid, "slippage_pct": self.args.close_slippage_pct},
+            )
+            self.store.update_intent(ikey, status="submitted")
+            try:
+                ex = self.api.close_position(self.address, pid, self.args.close_slippage_pct, ikey)
+            except ApiError as exc:
+                st = "unknown" if exc.status in (0, 504) else "failed"
+                self.store.update_intent(ikey, status=st, error=str(exc), response=exc.body)
+                self.log.warning("Reduce CLOSE %s for pos=%s: %s (will re-check)", st, pid, exc)
+                return ("halted", 0) if st == "unknown" else ("waiting", self.args.reduce_check_sec)
+            self.store.update_intent(
+                ikey,
+                status=ex.get("status", "unknown"),
+                execution_id=parse_int(ex.get("id")),
+                tx_hash=ex.get("tx_hash"),
+                response=ex,
+                error=ex.get("error"),
+            )
+            if ex.get("status") == "succeeded":
+                self.log.info("Reduce CLOSED pos=%s tx=%s", pid, ex.get("tx_hash"))
+                return "closed", self.args.reduce_interval_sec
+            self.log.warning("Reduce CLOSE status=%s err=%s", ex.get("status"), ex.get("error"))
+            return "waiting", self.args.reduce_check_sec
+
+        # Partial reduce via POST /trade/adjust (opposite sign of current raw_delta).
+        slice_raw = min(abs(raw_delta) - 1, max(1, int(round((probe_size / spot) * 1e6))))
+        adjust_delta = -slice_raw if raw_delta > 0 else slice_raw
+        self.log.info(
+            "Reduce SLICE pos=%s (%s rem=%.2f USDC, human_delta=%.6f): adjust perp_delta=%d (~%.2f USDC, impact=%s bp, dry_run=%s)",
+            pid,
+            "LONG" if is_long else "SHORT",
+            rem_notional,
+            human_delta,
+            adjust_delta,
+            (slice_raw / 1e6) * spot,
+            f"{impact_bp:.2f}" if impact_bp is not None else "n/a",
+            self.args.dry_run,
+        )
+        if self.args.dry_run:
+            return "reduced", self.args.reduce_interval_sec
+
+        ikey = f"mag-reduce-{pid}-{uuid.uuid4().hex[:10]}"
+        self.store.create_intent(
+            idempotency_key=ikey,
+            action="adjust_taker",
+            mode="reduce",
+            signal_id=None,
+            position_id=pid,
+            perp_address=self.address,
+            request_payload={
+                "perp_address": self.address,
+                "position_id": pid,
+                "margin_delta": 0.0,
+                "perp_delta": str(adjust_delta),
+                "slippage_pct": self.args.close_slippage_pct,
+            },
+        )
+        self.store.update_intent(ikey, status="submitted")
+        try:
+            ex = self.api.adjust_position(self.address, pid, adjust_delta, self.args.close_slippage_pct, ikey)
+        except ApiError as exc:
+            st = "unknown" if exc.status in (0, 504) else "failed"
+            self.store.update_intent(ikey, status=st, error=str(exc), response=exc.body)
+            self.log.warning("Reduce SLICE %s for pos=%s: %s", st, pid, exc)
+            if st == "unknown":
+                self.log.error("HALT: Reduce outcome unknown for key=%s; check /trade/executions and /me/positions.", ikey)
+                return "halted", 0
+            return "waiting", self.args.reduce_check_sec
+
+        self.store.update_intent(
+            ikey,
+            status=ex.get("status", "unknown"),
+            execution_id=parse_int(ex.get("id")),
+            tx_hash=ex.get("tx_hash"),
+            response=ex,
+            error=ex.get("error"),
+        )
+        if ex.get("status") == "succeeded":
+            self.log.info("Reduce SLICE SUCCEEDED pos=%s tx=%s; next slice in %ds", pid, ex.get("tx_hash"), self.args.reduce_interval_sec)
+            return "reduced", self.args.reduce_interval_sec
+        self.log.warning("Reduce SLICE status=%s err=%s; retrying after %ds", ex.get("status"), ex.get("error"), self.args.reduce_check_sec)
+        return "waiting", self.args.reduce_check_sec
+
+    def run_reduce(self, target_ids: list[str] | None) -> int:
+        info = self.verify_market_and_account(require_trade_scope=True)
+        spot = parse_float(info["live"].get("spot_price") or info["live"].get("mark_price")) or 0.0
+        positions = [
+            p for p in info["positions"]
+            if not p.get("is_maker") and (target_ids is None or str(p.get("id")) in target_ids)
+        ]
+        if not positions:
+            self.log.info("No matching open taker %s positions to reduce.", TICKER)
+            return 0
+
+        summary_lines = [
+            f"SLOW LIQUIDITY-AWARE REDUCE PLAN ({TICKER} {self.address}) dry_run={self.args.dry_run}",
+            f"  slice={self.args.reduce_slice_usdc:.2f} USDC, interval={self.args.reduce_interval_sec}s, "
+            f"check_every={self.args.reduce_check_sec}s, max_exit_impact={self.args.max_exit_impact_bp:.1f} bp, slippage={self.args.close_slippage_pct:.2f}%",
+        ]
+        for p in positions:
+            notional, raw_d, human_d = self._position_notional_and_raw_delta(p, spot)
+            summary_lines.append(
+                f"  - pos_id={p.get('id')} {'LONG' if p.get('is_long') else 'SHORT'} "
+                f"margin={p.get('margin')} human_delta={human_d:.6f} (raw={raw_d}) ~notional={notional:.2f} USDC"
+            )
+        plan = "\n".join(summary_lines)
+        self.log.info("\n%s", plan)
+
+        if not self.args.dry_run and not self.confirm_fn(plan):
+            self.log.info("Slow reduce cancelled by user.")
+            return 0
+
+        try:
+            while True:
+                status, wait_s = self.reduce_step(target_ids)
+                if status == "done":
+                    return 0
+                if status == "halted":
+                    return 1
+                if self.args.dry_run and status in ("reduced", "closed"):
+                    self.log.info("Dry-run completed one simulated step.")
+                    return 0
+                time.sleep(max(1, wait_s))
+        except KeyboardInterrupt:
+            self.log.info("Slow reduce stopped by user.")
+            return 0
+
     # -- Main Loop ---------------------------------------------------------
 
     def step(self) -> bool:
@@ -2206,6 +2516,8 @@ def build_parser() -> argparse.ArgumentParser:
     action.add_argument("--sim", action="store_true", help="Run real-time simulation against perpcity.sqlite (default)")
     action.add_argument("--live", action="store_true", help="Run live trading (requires PERPCITY_TRADING_KEY & confirmation)")
     action.add_argument("--close-position", metavar="POS_ID", help="Manually close an open live position by position_id")
+    action.add_argument("--reduce-position", metavar="POS_ID", help="Slowly reduce one open taker position when exit liquidity allows")
+    action.add_argument("--reduce-all", action="store_true", help="Slowly reduce all open taker MAGNETO positions when exit liquidity allows")
     action.add_argument("--stats", action="store_true", help="Print PnL and trade statistics from magneto_live.sqlite")
 
     p.add_argument("--db", type=Path, default=Path("perpcity.sqlite"), help="Read-only recorder DB path")
@@ -2236,6 +2548,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--sim-fee-bp", type=float, default=51.0, help="Simulated one-way fee in bp")
     p.add_argument("--sim-impact-bp", type=float, default=8.0, help="Simulated one-way impact in bp")
+    p.add_argument("--reduce-slice-usdc", type=float, default=15.0, help="Target notional USDC per slow-reduce slice")
+    p.add_argument("--reduce-interval-sec", type=int, default=120, help="Wait seconds between successful reduce slices")
+    p.add_argument("--reduce-check-sec", type=int, default=20, help="Poll seconds when waiting for exit liquidity")
+    p.add_argument("--max-exit-impact-bp", type=float, default=80.0, help="Max acceptable exit price impact in bp for slow reduce")
+    p.add_argument("--reduce-min-notional", type=float, default=12.0, help="Remaining notional threshold to switch from adjust to full close")
+    p.add_argument("--dry-run", action="store_true", help="Probe liquidity and print reduce plan without sending orders")
     p.add_argument("--verbose", action="store_true", help="Enable debug logging")
     return p
 
@@ -2247,7 +2565,8 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("Invalid --address")
     if args.state_db.resolve() == args.db.resolve():
         parser.error("--state-db must be separate from --db")
-    for name in ("margin", "leverage", "threshold", "max_cost_bp", "max_loss_usdc", "daily_loss_limit"):
+    for name in ("margin", "leverage", "threshold", "max_cost_bp", "max_loss_usdc", "daily_loss_limit",
+                 "reduce_slice_usdc", "max_exit_impact_bp", "reduce_min_notional"):
         v = getattr(args, name)
         if not math.isfinite(v) or v <= 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and > 0")
@@ -2255,8 +2574,8 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         v = getattr(args, name)
         if not math.isfinite(v) or not (0 <= v < 100):
             parser.error(f"--{name.replace('_', '-')} must be in [0, 100)")
-    if args.hold_sec < 10 or args.max_trades < 1 or args.poll_sec <= 0:
-        parser.error("Invalid --hold-sec, --max-trades, or --poll-sec")
+    if args.hold_sec < 10 or args.max_trades < 1 or args.poll_sec <= 0 or args.reduce_interval_sec < 1 or args.reduce_check_sec < 1:
+        parser.error("Invalid --hold-sec, --max-trades, --poll-sec, or --reduce-* interval")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2277,10 +2596,10 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("Sim today: %s", store.daily_stats("sim"))
             return 0
 
-        if args.live or args.quote_only or args.close_position:
+        if args.live or args.quote_only or args.close_position or args.reduce_position or args.reduce_all:
             if not trading_key:
                 logger.error(
-                    "PERPCITY_TRADING_KEY is required for --live / --quote-only / --close-position. "
+                    "PERPCITY_TRADING_KEY is required for --live / --quote-only / --close-position / --reduce-*. "
                     "Do not reuse the read-only PERPCITY_API_KEY."
                 )
                 return 1
@@ -2297,6 +2616,10 @@ def main(argv: list[str] | None = None) -> int:
             return trader.run_quote_only()
         if args.close_position:
             return trader.manual_close(args.close_position)
+        if args.reduce_position:
+            return trader.run_reduce([str(args.reduce_position)])
+        if args.reduce_all:
+            return trader.run_reduce(None)
         return trader.run_loop()
     finally:
         store.close()

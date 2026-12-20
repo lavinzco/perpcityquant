@@ -505,6 +505,76 @@ class MagnetoLiveTests(unittest.TestCase):
         self.assertFalse(trader.reconcile_live())
         store2.close()
 
+    # 7. Slow liquidity-aware reduction: waits when thin, adjusts partial slice, closes final piece
+    def test_slow_reduce_liquidity_probe_slice_and_final_close(self) -> None:
+        api = self._mock_api(spot=67.0, idx=67.0, rate=0.0)
+        # Position 101: LONG ~67 USDC (human perp_delta = 1.0, usd_delta = -67.0)
+        big_pos = {
+            "id": 101,
+            "perp_address": ml.DEFAULT_ADDRESS,
+            "is_maker": False,
+            "is_long": True,
+            "is_closed": False,
+            "margin": "30",
+            "perp_delta": "1.0",
+            "usd_delta": "-67.0",
+        }
+        small_pos = dict(big_pos, perp_delta="0.2", usd_delta="-13.4")  # ~13.4 USDC remaining -> triggers full close
+
+        args = self._make_args(
+            live=True,
+            reduce_slice_usdc=15.0,
+            reduce_interval_sec=120,
+            reduce_check_sec=20,
+            max_exit_impact_bp=80.0,
+            reduce_min_notional=12.0,
+            dry_run=False,
+        )
+        store = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store, self.logger, confirm_fn=lambda _: True)
+
+        # Case A: liquidity too thin (would_revert & max_notional < 8) -> waits without sending order!
+        api.get_positions.return_value = {"items": [big_pos], "total": 1, "has_more": False}
+        api.quote_open.return_value = {
+            "simulation": "reverted",
+            "would_revert": {"code": "price_impact_too_high"},
+            "exceeds_liquidity": True,
+            "max_notional": 4.0,
+        }
+        status, wait_s = trader.reduce_step(["101"])
+        self.assertEqual(status, "waiting")
+        self.assertEqual(wait_s, 20)
+        api.adjust_position.assert_not_called()
+        api.close_position.assert_not_called()
+
+        # Case B: liquidity recovers -> sends partial adjust with NEGATIVE raw perp_delta to reduce LONG!
+        api.quote_open.return_value = {
+            "simulation": "ok",
+            "would_revert": None,
+            "exceeds_liquidity": False,
+            "fill_price": 66.85,  # ~22.4 bp short impact < 80 bp
+            "max_notional": 50.0,
+        }
+        api.adjust_position.return_value = {"id": 201, "status": "succeeded", "tx_hash": "0xadj1"}
+        status, wait_s = trader.reduce_step(["101"])
+        self.assertEqual(status, "reduced")
+        self.assertEqual(wait_s, 120)
+        api.adjust_position.assert_called_once()
+        # Verify opposite sign (negative raw integer to reduce LONG): round(15 / 67 * 1e6) = 223881 -> -223881
+        call_args = api.adjust_position.call_args[0]
+        self.assertEqual(call_args[1], "101")
+        self.assertLess(call_args[2], 0)
+        self.assertAlmostEqual(abs(call_args[2]), round(15.0 / 67.0 * 1e6), delta=5)
+
+        # Case C: remaining notional <= 1.25 * slice -> switches to full POST /trade/close!
+        api.get_positions.return_value = {"items": [small_pos], "total": 1, "has_more": False}
+        api.close_position.return_value = {"id": 202, "status": "succeeded", "tx_hash": "0xcls1"}
+        status, _ = trader.reduce_step(["101"])
+        self.assertEqual(status, "closed")
+        api.close_position.assert_called_once()
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

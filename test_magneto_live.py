@@ -1,0 +1,472 @@
+"""Unit tests for magneto_live.py. Uses local SQLite and mock API; never sends live orders."""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import MagicMock
+
+import magneto_live as ml
+
+
+def make_recorder_db(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE observations(
+            ticker TEXT, event_id TEXT, event_ms INTEGER, imported_ms INTEGER,
+            seen_ms INTEGER, value REAL, bootstrap INTEGER, raw_json TEXT,
+            PRIMARY KEY(ticker, event_id));
+        CREATE TABLE polls(
+            ticker TEXT, started_ms INTEGER, received_ms INTEGER, url TEXT,
+            http_date TEXT, age TEXT, n INTEGER, added INTEGER, error TEXT);
+        CREATE TABLE focus_ticks(
+            sample_id INTEGER PRIMARY KEY, ticker TEXT, address TEXT,
+            started_ms INTEGER, received_ms INTEGER);
+        CREATE TABLE samples(
+            id INTEGER PRIMARY KEY, address TEXT, received_ms INTEGER, source_time TEXT,
+            indexed_block TEXT, indexed_at TEXT, spot TEXT, fair TEXT, idx TEXT,
+            funding_usd TEXT, funding_rate TEXT, oi_long TEXT, oi_short TEXT,
+            liquidity TEXT, raw_json TEXT);
+        """
+    )
+    return conn
+
+
+def insert_tick(
+    conn: sqlite3.Connection,
+    sample_id: int,
+    received_ms: int,
+    spot: float,
+    idx: float,
+    funding_rate: float | None,
+    funding_usd: float | None,
+    address: str = ml.DEFAULT_ADDRESS,
+) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                sample_id,
+                address,
+                received_ms,
+                "2026-12-20T06:00:00Z",
+                "100",
+                "2026-12-20T06:00:00Z",
+                str(spot),
+                str(spot),
+                str(idx),
+                None if funding_usd is None else str(funding_usd),
+                None if funding_rate is None else str(funding_rate),
+                "0",
+                "0",
+                "1000000000",
+                "{}",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO focus_ticks VALUES(?,?,?,?,?)",
+            (sample_id, ml.TICKER, address, received_ms - 100, received_ms),
+        )
+
+
+def insert_obs(
+    conn: sqlite3.Connection,
+    event_id: str,
+    event_ms: int,
+    seen_ms: int,
+    value: float,
+    bootstrap: int = 0,
+    raw: dict | None = None,
+) -> None:
+    raw_obj = raw if raw is not None else {"satellite": 19, "total": value}
+    with conn:
+        conn.execute(
+            "INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)",
+            (ml.TICKER, event_id, event_ms, None, seen_ms, value, bootstrap, json.dumps(raw_obj)),
+        )
+
+
+def insert_poll(conn: sqlite3.Connection, received_ms: int, error: str | None = None) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO polls VALUES(?,?,?,?,?,?,?,?,?)",
+            (ml.TICKER, received_ms - 200, received_ms, "https://noaa", None, None, 10, 1, error),
+        )
+
+
+class MagnetoLiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.rec_path = self.dir / "perpcity.sqlite"
+        self.state_path = self.dir / "magneto_live.sqlite"
+        self.log_path = self.dir / "magneto_live.log"
+        self.rec_conn = make_recorder_db(self.rec_path)
+        self.logger = logging.getLogger(f"test_{self._testMethodName}")
+        self.logger.handlers.clear()
+        self.logger.addHandler(logging.NullHandler())
+
+    def tearDown(self) -> None:
+        self.rec_conn.close()
+        self.tmp.cleanup()
+
+    def _make_args(self, live: bool = False, **overrides) -> object:
+        argv = [
+            "--live" if live else "--sim",
+            "--db",
+            str(self.rec_path),
+            "--state-db",
+            str(self.state_path),
+            "--log",
+            str(self.log_path),
+            "--margin",
+            "10",
+            "--leverage",
+            "1",
+            "--max-cost-bp",
+            "150",
+            "--max-loss-usdc",
+            "2",
+            "--daily-loss-limit",
+            "5",
+            "--hold-sec",
+            "300",
+        ]
+        parser = ml.build_parser()
+        args = parser.parse_args(argv)
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        return args
+
+    def _mock_api(self, spot: float = 99.0, idx: float = 100.0, rate: float = -0.01) -> MagicMock:
+        api = MagicMock(spec=ml.BotApiClient)
+        api.get_time.return_value = {"server_time_ms": ml.now_ms()}
+        api.get_me.return_value = {
+            "api_key": {"id": 1, "name": "trader", "kind": "agent", "scopes": ["read", "trade"]},
+            "can_trade": True,
+            "trading_address": "0x1111111111111111111111111111111111111111",
+            "trading_status": "bound",
+            "approved_markets": [{"perp_address": ml.DEFAULT_ADDRESS, "ticker": ml.TICKER}],
+        }
+        api.get_market.return_value = {
+            "market": {"perp_address": ml.DEFAULT_ADDRESS, "ticker": ml.TICKER},
+            "live": {
+                "spot_price": str(spot),
+                "index_price": str(idx),
+                "funding_rate_per_day": str(rate),
+                "funding_per_day_usd": str(rate * spot),
+            },
+        }
+        api.get_positions.return_value = {"items": [], "total": 0, "has_more": False}
+        api.get_executions.return_value = {"items": [], "total": 0, "has_more": False}
+        api.quote_open.return_value = {
+            "simulation": "ok",
+            "would_revert": None,
+            "fill_price": spot * 1.0005,
+            "perp_delta": 10.0 / (spot * 1.0005),
+            "opening_fee": 0.05,
+            "min_margin": 5.06,
+            "max_margin": 50.0,
+            "max_notional": 100.0,
+        }
+        return api
+
+    # 1. Signal filters, lag, satellite switch, out-of-order, missing values
+    def test_signal_filters_and_lag(self) -> None:
+        base = ml.now_ms()
+        obs = ml.NoaaObs("19/t1", base - 120_000, base, 100.8, {"satellite": 19})
+        good_tick = ml.MarketTick(base - 2000, 99.5, 100.0, -0.01, -1.0, 99.5, 1e9, None, None)
+
+        dec = ml.evaluate_signal(
+            obs, good_tick, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertTrue(dec.accepted)
+        self.assertEqual(dec.side, 1)
+
+        # Stale tick (> 15s before seen_ms)
+        stale_tick = ml.MarketTick(base - 20_000, 99.5, 100.0, -0.01, -1.0, 99.5, 1e9, None, None)
+        dec = ml.evaluate_signal(
+            obs, stale_tick, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, "stale_tick")
+
+        # Stale wall clock (> 15s after seen_ms)
+        dec = ml.evaluate_signal(
+            obs, good_tick, now_t=base + 20_000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, "stale_signal_wall")
+
+        # Basis filter fails for long (spot >= idx)
+        bad_basis = ml.MarketTick(base - 2000, 100.1, 100.0, -0.01, -1.0, 100.1, 1e9, None, None)
+        dec = ml.evaluate_signal(
+            obs, bad_basis, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, "basis_filter")
+
+        # Funding filter fails for long (funding_rate >= 0)
+        bad_fund = ml.MarketTick(base - 2000, 99.5, 100.0, 0.01, 1.0, 99.5, 1e9, None, None)
+        dec = ml.evaluate_signal(
+            obs, bad_fund, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, "funding_filter")
+
+        # Missing funding rejected
+        no_fund = ml.MarketTick(base - 2000, 99.5, 100.0, None, None, 99.5, 1e9, None, None)
+        dec = ml.evaluate_signal(
+            obs, no_fund, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, "missing_funding")
+
+        # Satellite mismatch rejected
+        sat18 = ml.NoaaObs("18/t1", base - 120_000, base, 100.8, {"satellite": 18})
+        dec = ml.evaluate_signal(
+            sat18, good_tick, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=None, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertIn("satellite_mismatch", dec.reason)
+
+        # Out of order event_ms rejected
+        dec = ml.evaluate_signal(
+            obs, good_tick, now_t=base + 1000, startup_ms=base - 5000,
+            last_event_ms=obs.event_ms, threshold_nt=0.5, max_lag_ms=15_000, allow_satellite="19",
+        )
+        self.assertFalse(dec.accepted)
+        self.assertEqual(dec.reason, "out_of_order_event")
+
+    # 2. Duplicate signal prevention across restarts
+    def test_duplicate_signal_prevented_across_restart(self) -> None:
+        t = ml.now_ms()
+        insert_poll(self.rec_conn, t - 1000)
+        insert_tick(self.rec_conn, 1, t - 1000, 99.0, 100.0, -0.01, -1.0)
+        insert_obs(self.rec_conn, "19/dup-1", t - 60_000, t, 101.0)
+
+        args = self._make_args(live=False, max_trades=5)
+        store = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, None, reader, store, self.logger)
+        trader.startup_ms = t - 5000
+        trader.last_seen_ms = t - 5000
+
+        trader.step()
+        pos = store.get_open_position("sim")
+        self.assertIsNotNone(pos)
+        self.assertTrue(store.is_event_processed("19/dup-1"))
+        # Close sim position so trader could open again if duplicate wasn't blocked.
+        store.mark_position_closed(pos["id"], close_reason="test", exit_price=99.5, close_tx_hash=None, realized_pnl_usdc=0.05)
+        store.close()
+
+        # Restart with reset cursor to simulate replay/restart on same DB.
+        store2 = ml.TradeStore(self.state_path)
+        store2.set_meta("last_seen_ms", str(t - 5000))
+        trader2 = ml.MagnetoTrader(args, None, reader, store2, self.logger)
+        trader2.startup_ms = t - 5000
+        trader2.step()
+        self.assertIsNone(store2.get_open_position("sim"))
+        store2.close()
+
+    # 3. Quote rejection (would_revert, min_margin, high cost)
+    def test_quote_rejection_cases(self) -> None:
+        # would_revert
+        qa = ml.analyze_quote(
+            {"simulation": "reverted", "would_revert": {"code": "price_impact_too_high"}},
+            is_long=True, margin=10, leverage=1, slippage_pct=1, spot_price=100,
+            max_cost_bp=150, max_loss_usdc=2,
+        )
+        self.assertFalse(qa.ok)
+        self.assertIn("would_revert", qa.reason)
+
+        # below min_margin
+        qa = ml.analyze_quote(
+            {"simulation": "ok", "would_revert": None, "fill_price": 100.1, "opening_fee": 0.05, "min_margin": 12.0},
+            is_long=True, margin=10, leverage=1, slippage_pct=1, spot_price=100,
+            max_cost_bp=150, max_loss_usdc=2,
+        )
+        self.assertFalse(qa.ok)
+        self.assertIn("below_min_margin", qa.reason)
+
+        # cost too high (round trip > max_cost_bp)
+        qa = ml.analyze_quote(
+            {"simulation": "ok", "would_revert": None, "fill_price": 100.5, "opening_fee": 0.06},
+            is_long=True, margin=10, leverage=1, slippage_pct=1, spot_price=100,
+            max_cost_bp=150, max_loss_usdc=2,
+        )
+        # entry_fee=60bp, impact=50bp -> round_trip=220bp > 150bp
+        self.assertFalse(qa.ok)
+        self.assertIn("cost_too_high", qa.reason)
+
+    # 4. Open timeout (504/network) that actually filled on-chain -> reconciled into open position
+    def test_open_timeout_filled_on_chain_reconciled(self) -> None:
+        t = ml.now_ms()
+        insert_poll(self.rec_conn, t - 1000)
+        insert_tick(self.rec_conn, 1, t - 1000, 99.0, 100.0, -0.01, -1.0)
+        insert_obs(self.rec_conn, "19/timeout-1", t - 60_000, t, 101.0)
+
+        api = self._mock_api(spot=99.0, idx=100.0, rate=-0.01)
+        # Simulate 504 unknown outcome on POST /trade/open
+        api.open_position.side_effect = ml.ApiError(504, "execution_outcome_unknown", "timeout")
+        # After timeout, /me/positions reveals the position DID open on-chain!
+        opened_pos = {
+            "id": 42,
+            "open_timestamp": t // 1000,
+            "perp_address": ml.DEFAULT_ADDRESS,
+            "is_maker": False,
+            "is_long": True,
+            "is_closed": False,
+            "margin": "10",
+            "perp_delta": "0.101",
+            "unrealized_pnl": "0.0",
+            "effective_margin": "10.0",
+        }
+        # First reconcile (pre-open) returns empty; post-timeout reconcile returns the filled position.
+        api.get_positions.side_effect = [
+            {"items": [], "total": 0, "has_more": False},  # step() reconcile
+            {"items": [], "total": 0, "has_more": False},  # _open_live pre-send reconcile
+            {"items": [opened_pos], "total": 1, "has_more": False},  # post-504 reconcile
+        ]
+
+        args = self._make_args(live=True)
+        store = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store, self.logger, confirm_fn=lambda _: True)
+        trader.startup_ms = t - 5000
+        trader.last_seen_ms = t - 5000
+
+        trader.step()
+
+        # Must have called open_position ONLY ONCE (no retry with new key!)
+        self.assertEqual(api.open_position.call_count, 1)
+        pos = store.get_open_position("live")
+        self.assertIsNotNone(pos)
+        self.assertEqual(pos["position_id"], "42")
+        self.assertEqual(pos["status"], "open")
+        store.close()
+
+    # 5. Restart recovery: restarts with an already-open position and closes it on deadline
+    def test_restart_recovery_and_exit_management(self) -> None:
+        t = ml.now_ms()
+        store = ml.TradeStore(self.state_path)
+        store.create_position(
+            mode="live",
+            position_id="77",
+            open_idempotency_key="mag-open-prior",
+            signal_id=1,
+            event_id="19/prior",
+            is_long=True,
+            margin=10.0,
+            leverage=1.0,
+            perp_delta=0.1,
+            entry_price=100.0,
+            open_tx_hash="0xopen",
+            opened_ms=t - 310_000,
+            deadline_ms=t - 10_000,  # Already past deadline!
+            est_fee_usdc=0.1,
+        )
+        store.close()
+
+        api = self._mock_api()
+        open_item = {
+            "id": 77,
+            "perp_address": ml.DEFAULT_ADDRESS,
+            "is_long": True,
+            "is_closed": False,
+            "margin": "10",
+            "effective_margin": "10.25",
+            "unrealized_pnl": "0.25",
+        }
+        closed_item = {
+            "id": 77,
+            "perp_address": ml.DEFAULT_ADDRESS,
+            "is_long": True,
+            "is_closed": True,
+            "margin": "10",
+            "effective_margin": "10.25",
+            "spot_price": "102.5",
+        }
+        api.get_positions.side_effect = [
+            {"items": [open_item], "total": 1, "has_more": False},  # _manage_live_position poll
+            {"items": [], "total": 0, "has_more": False},           # _finalize check open=0
+            {"items": [closed_item], "total": 1, "has_more": False},  # _finalize closed fetch
+        ]
+        api.close_position.return_value = {
+            "id": 99,
+            "status": "succeeded",
+            "action": "close",
+            "tx_hash": "0xclose77",
+        }
+
+        # Note: NO NOAA data / NO polls in recorder DB — exit must STILL execute!
+        args = self._make_args(live=True)
+        store2 = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store2, self.logger)
+        trader.step()
+
+        api.close_position.assert_called_once()
+        self.assertIsNone(store2.get_open_position("live"))
+        stats = store2.all_time_stats("live")
+        self.assertEqual(stats["closed_positions"], 1)
+        self.assertAlmostEqual(stats["realized_pnl_usdc"], 0.25)
+        store2.close()
+
+    # 6. Exit failure halts new opens and keeps position tracked
+    def test_exit_failure_halts_new_opens(self) -> None:
+        t = ml.now_ms()
+        store = ml.TradeStore(self.state_path)
+        store.create_position(
+            mode="live",
+            position_id="88",
+            open_idempotency_key="mag-open-88",
+            signal_id=1,
+            event_id="19/e88",
+            is_long=False,
+            margin=10.0,
+            leverage=1.0,
+            perp_delta=-0.1,
+            entry_price=100.0,
+            open_tx_hash="0xopen88",
+            opened_ms=t - 310_000,
+            deadline_ms=t - 5_000,
+            est_fee_usdc=0.1,
+        )
+        store.close()
+
+        api = self._mock_api()
+        api.get_positions.return_value = {
+            "items": [{"id": 88, "perp_address": ml.DEFAULT_ADDRESS, "is_long": False, "is_closed": False, "margin": "10"}],
+            "total": 1,
+            "has_more": False,
+        }
+        api.close_position.side_effect = ml.ApiError(502, "execution_failed", "executor down")
+
+        args = self._make_args(live=True)
+        store2 = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store2, self.logger)
+        trader.step()
+
+        self.assertIsNotNone(trader.halted_reason)
+        self.assertIn("close_failed:88", trader.halted_reason)
+        self.assertIsNotNone(store2.get_open_position("live"))
+        self.assertFalse(trader.reconcile_live())
+        store2.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

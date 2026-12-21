@@ -873,6 +873,65 @@ class MagnetoLiveTests(unittest.TestCase):
             self.assertIsNone(st.get_open_position("sim"))  # Sim state untouched
             st.close()
 
+    # 10. --snipe exit: waits when illiquid, peels partial slice when partial liquidity appears, retries 422, closes cleanly
+    def test_snipe_exit_partial_then_422_retry_then_full_close(self) -> None:
+        t = ml.now_ms()
+        store = ml.TradeStore(self.state_path)
+        store.create_position(
+            mode="live", position_id="606", open_idempotency_key="k606", signal_id=None,
+            event_id="cycle-2026-12-20-SHORT", strategy="cycle", is_long=True,
+            margin=30.0, leverage=2.0, perp_delta=1.0, entry_price=67.0,
+            open_tx_hash="0x606", opened_ms=t - 600_000, deadline_ms=t - 10_000, est_fee_usdc=0.3,
+        )
+        api = self._mock_api(spot=67.0, idx=67.0, rate=0.0)
+        args = self._make_args(live=True, strategy="cycle", snipe=True, snipe_poll_sec=2.0, reduce_slice_usdc=15.0, max_exit_impact_bp=80.0)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store, self.logger)
+
+        open_big = {"id": 606, "perp_address": ml.DEFAULT_ADDRESS, "is_long": True, "is_closed": False, "margin": "30", "perp_delta": "1.0", "usd_delta": "-67.0"}
+        open_small = {"id": 606, "perp_address": ml.DEFAULT_ADDRESS, "is_long": True, "is_closed": False, "margin": "30", "perp_delta": "0.2", "usd_delta": "-13.4"}
+        closed_606 = {"id": 606, "perp_address": ml.DEFAULT_ADDRESS, "is_long": True, "is_closed": True, "close_timestamp": t // 1000, "realized_pnl": "0.50", "spot_price": "67.5"}
+
+        # Step 1: Completely illiquid -> waits without halting or sending order
+        api.get_positions.return_value = {"items": [open_big], "total": 1, "has_more": False}
+        api.quote_open.return_value = {"simulation": "reverted", "would_revert": {"code": "price_impact_too_high"}, "exceeds_liquidity": True, "max_notional": 4.0}
+        trader.step()
+        self.assertIsNone(trader.halted_reason)
+        api.adjust_position.assert_not_called()
+        api.close_position.assert_not_called()
+
+        # Step 2: Partial liquidity (max_notional=25) -> peels 15 USDC via POST /trade/adjust!
+        api.quote_open.side_effect = [
+            {"simulation": "reverted", "would_revert": {"code": "price_impact_too_high"}, "exceeds_liquidity": True, "max_notional": 25.0},
+            {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fill_price": 66.85, "max_notional": 25.0},
+        ]
+        api.adjust_position.return_value = {"id": 701, "status": "succeeded", "tx_hash": "0xadj606", "realized_pnl": "0.10"}
+        trader.step()
+        self.assertEqual(api.adjust_position.call_count, 1)
+        self.assertIsNone(trader.halted_reason)
+
+        # Step 3: Remaining is small (13.4 USDC), full quote ok, but close hits 422 (snatched mid-flight) -> does NOT halt!
+        api.get_positions.return_value = {"items": [open_small], "total": 1, "has_more": False}
+        api.quote_open.side_effect = None
+        api.quote_open.return_value = {"simulation": "ok", "would_revert": None, "exceeds_liquidity": False, "fill_price": 66.90, "max_notional": 30.0}
+        api.close_position.side_effect = ml.ApiError(422, "price_impact_too_high", "liquidity vanished")
+        trader.step()
+        self.assertIsNone(trader.halted_reason)
+        self.assertEqual(store.get_open_position("live")["status"], "open")
+
+        # Step 4: Next snipe poll succeeds -> closes cleanly and settles!
+        api.close_position.side_effect = None
+        api.close_position.return_value = {"id": 702, "status": "succeeded", "tx_hash": "0xcls606", "realized_pnl": "0.50"}
+        api.get_positions.side_effect = [
+            {"items": [open_small], "total": 1, "has_more": False},
+            {"items": [], "total": 0, "has_more": False},
+            {"items": [closed_606], "total": 1, "has_more": False},
+        ]
+        trader.step()
+        self.assertIsNone(store.get_open_position("live"))
+        self.assertAlmostEqual(store.all_time_stats("live")["realized_pnl_usdc"], 0.60)  # 0.10 partial + 0.50 final!
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

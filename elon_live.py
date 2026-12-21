@@ -345,6 +345,26 @@ class BotApiClient:
             "POST", "/trade/close", body=payload, idempotency_key=idempotency_key, retry_429=False
         )
 
+    def adjust_position(
+        self,
+        perp_address: str,
+        position_id: str | int,
+        perp_delta: int,
+        slippage_pct: float,
+        idempotency_key: str,
+        margin_delta: float = 0.0,
+    ) -> dict[str, Any]:
+        payload = {
+            "perp_address": perp_address,
+            "position_id": str(position_id),
+            "margin_delta": float(margin_delta),
+            "perp_delta": str(int(perp_delta)),
+            "slippage_pct": float(slippage_pct),
+        }
+        return self._request(
+            "POST", "/trade/adjust", body=payload, idempotency_key=idempotency_key, retry_429=False
+        )
+
 
 # ---------------------------------------------------------------------------
 # Read-only Recorder DB Reader (perpcity.sqlite, URI mode=ro, short queries)
@@ -2291,7 +2311,107 @@ class ElonTrader:
 
         if reason is None:
             return
+        if getattr(self.args, "snipe", False):
+            self._snipe_exit_live_position(pos, exch_pos if "exch_pos" in locals() else None, reason)
+            return
         self._close_live_position(pos, reason)
+
+    def _snipe_exit_live_position(
+        self, pos: sqlite3.Row, exch_pos: dict[str, Any] | None, reason: str
+    ) -> None:
+        """Continuously watch SHORT exit liquidity and grab full close or partial slice as soon as available."""
+        assert self.api is not None
+        pid = pos["position_id"]
+        if not pid:
+            self.halted_reason = "missing_position_id_for_close"
+            return
+        existing = [
+            i for i in self.store.unresolved_intents("live")
+            if i["action"] in ("close", "adjust_taker") and str(i["position_id"]) == str(pid)
+        ]
+        if existing:
+            self.reconcile_live()
+            return
+        try:
+            live = (self.api.get_market(self.address).get("live")) or {}
+            spot = parse_float(live.get("spot_price") or live.get("mark_price"))
+        except ApiError as exc:
+            self.log.warning("Snipe-exit market poll failed for pos=%s: %s", pid, exc)
+            return
+        if spot is None or spot <= 0:
+            return
+
+        pd = parse_float(exch_pos.get("perp_delta")) if isinstance(exch_pos, dict) else None
+        if pd is not None and pd != 0:
+            usd_d = parse_float(exch_pos.get("usd_delta")) if isinstance(exch_pos, dict) else None
+            is_raw = bool(usd_d and abs(usd_d) > 0 and (abs(pd) * spot) / abs(usd_d) > 100_000)
+            raw_delta = int(round(pd)) if is_raw else int(round(pd * 1e6))
+            rem_notional = abs(raw_delta / 1e6) * spot
+        else:
+            rem_notional = float(pos["notional"] or 0.0)
+            raw_delta = int(round((rem_notional / spot) * 1e6))
+        if rem_notional <= 0 or raw_delta == 0:
+            self.reconcile_live()
+            return
+
+        ok_full, full_reason, full_imp, max_notional = self._probe_exit_liquidity(rem_notional, spot)
+        if ok_full:
+            self.log.info("SNIPE EXIT FULL CLOSE pos=%s (rem=%.2f USDC, impact=%.2f bp, reason=%s)", pid, rem_notional, full_imp or 0.0, reason)
+            ikey = f"elon-snipeclose-{pid}-{uuid.uuid4().hex[:10]}"
+            self.store.create_intent(
+                idempotency_key=ikey, action="close", mode="live", signal_id=pos["signal_id"],
+                position_id=str(pid), perp_address=self.address,
+                request_payload={"perp_address": self.address, "position_id": str(pid), "slippage_pct": self.args.close_slippage_pct},
+            )
+            self.store.mark_position_closing(pos["id"], ikey)
+            self.store.update_intent(ikey, status="submitted")
+            try:
+                ex = self.api.close_position(self.address, pid, self.args.close_slippage_pct, ikey)
+            except ApiError as exc:
+                if is_uncertain_order_error(exc):
+                    self.store.update_intent(ikey, status="unknown", error=str(exc))
+                    self.halted_reason = f"close_unknown:{pid}"
+                    return
+                self.store.update_intent(ikey, status="failed", error=str(exc), response=exc.body)
+                self.store.mark_position_status(pos["id"], "open")
+                self.log.warning("Snipe-close rejected (%s) for pos=%s; continuing watch", exc.code, pid)
+                return
+            st = ex.get("status", "unknown")
+            self.store.update_intent(ikey, status=st, execution_id=parse_int(ex.get("id")), tx_hash=ex.get("tx_hash"), response=ex, error=ex.get("error"))
+            if st == "succeeded":
+                self._finalize_closed_live_position(pos, ex, close_reason=reason)
+            return
+
+        if max_notional is not None and max_notional >= 8.0 and rem_notional >= 14.0:
+            slice_usdc = min(self.args.reduce_slice_usdc, round(max_notional * 0.7, 2), rem_notional - 8.5)
+            if slice_usdc >= 6.0:
+                ok_part, _, part_imp, _ = self._probe_exit_liquidity(slice_usdc, spot)
+                if ok_part:
+                    slice_raw = min(abs(raw_delta) - 1, max(1, int(round((slice_usdc / spot) * 1e6))))
+                    adjust_delta = -slice_raw  # LONG -> negative reduces
+                    self.log.info("SNIPE EXIT PARTIAL SLICE pos=%s (rem=%.2f -> peel ~%.2f USDC, impact=%.2f bp)", pid, rem_notional, slice_usdc, part_imp or 0.0)
+                    ikey = f"elon-snipeadj-{pid}-{uuid.uuid4().hex[:10]}"
+                    self.store.create_intent(
+                        idempotency_key=ikey, action="adjust_taker", mode="live", signal_id=pos["signal_id"],
+                        position_id=str(pid), perp_address=self.address,
+                        request_payload={"perp_address": self.address, "position_id": str(pid), "margin_delta": 0.0, "perp_delta": str(adjust_delta), "slippage_pct": self.args.close_slippage_pct},
+                    )
+                    self.store.update_intent(ikey, status="submitted")
+                    try:
+                        ex = self.api.adjust_position(self.address, pid, adjust_delta, self.args.close_slippage_pct, ikey)
+                    except ApiError as exc:
+                        if is_uncertain_order_error(exc):
+                            self.store.update_intent(ikey, status="unknown", error=str(exc))
+                            self.halted_reason = f"snipe_adjust_unknown:{pid}"
+                            return
+                        self.store.update_intent(ikey, status="failed", error=str(exc), response=exc.body)
+                        self.log.warning("Snipe-adjust rejected (%s) for pos=%s; continuing watch", exc.code, pid)
+                        return
+                    st = ex.get("status", "unknown")
+                    self.store.update_intent(ikey, status=st, execution_id=parse_int(ex.get("id")), tx_hash=ex.get("tx_hash"), response=ex, error=ex.get("error"))
+                    return
+
+        self.log.info("SNIPE EXIT WAIT pos=%s (rem=%.2f USDC): %s (max_notional=%s)", pid, rem_notional, full_reason, max_notional)
 
     def _close_live_position(self, pos: sqlite3.Row, reason: str) -> bool:
         assert self.api is not None
@@ -2553,8 +2673,9 @@ class ElonTrader:
             self.args.cooldown_sec,
         )
         try:
+            sleep_s = self.args.snipe_poll_sec if getattr(self.args, "snipe", False) else self.args.poll_sec
             while self.step():
-                time.sleep(self.args.poll_sec)
+                time.sleep(sleep_s)
         except KeyboardInterrupt:
             self.log.info("Interrupted by user.")
         finally:
@@ -2616,6 +2737,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-clock-skew-ms", type=int, default=5_000)
     p.add_argument("--quote-ttl-ms", type=int, default=15_000)
     p.add_argument("--poll-sec", type=float, default=1.0)
+    p.add_argument("--snipe", action="store_true", help="Continuously watch thin liquidity and rapidly open/close or partial-unwind as soon as liquidity appears")
+    p.add_argument("--snipe-poll-sec", type=float, default=2.0, help="Poll interval in seconds in --snipe mode (>= 1.0s)")
+    p.add_argument("--reduce-slice-usdc", type=float, default=15.0, help="Partial unwind slice in USDC when full exit exceeds liquidity in --snipe mode")
     p.add_argument("--sim-fee-bp", type=float, default=51.0)
     p.add_argument("--sim-impact-bp", type=float, default=8.0)
     p.add_argument("--verbose", action="store_true")
@@ -2640,8 +2764,8 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         v = getattr(args, name)
         if not math.isfinite(v) or not (0 <= v < 100):
             parser.error(f"--{name.replace('_', '-')} must be in [0, 100)")
-    if args.min_hold_sec < 10 or args.hold_sec < args.min_hold_sec or args.cooldown_sec < 0 or args.max_trades < 1:
-        parser.error("Check --min-hold-sec, --hold-sec, --cooldown-sec, and --max-trades")
+    if args.min_hold_sec < 10 or args.hold_sec < args.min_hold_sec or args.cooldown_sec < 0 or args.max_trades < 1 or args.snipe_poll_sec < 1.0 or args.reduce_slice_usdc <= 0:
+        parser.error("Check --min-hold-sec, --hold-sec, --cooldown-sec, --max-trades, --snipe-poll-sec (>=1.0), and --reduce-slice-usdc")
 
 
 def main(argv: list[str] | None = None) -> int:

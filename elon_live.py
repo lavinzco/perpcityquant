@@ -1975,7 +1975,7 @@ class ElonTrader:
     ) -> tuple[bool, str, float | None, float | None]:
         """Probe SHORT (exit) liquidity via POST /trade/quote before opening a LONG."""
         assert self.api is not None
-        query_notional = max(probe_notional, 6.0)
+        query_notional = max(probe_notional, 5.1)
         try:
             raw = self.api.quote_open(self.address, False, query_notional, 1.0, self.args.close_slippage_pct)
         except ApiError as exc:
@@ -2010,7 +2010,7 @@ class ElonTrader:
             return None
         max_m = rem_notional / self.args.leverage
         eff_m = min(base_margin, round(max_m, 2))
-        if eff_m < 5.5:
+        if eff_m < 5.1:
             return None
         return eff_m
 
@@ -2035,7 +2035,7 @@ class ElonTrader:
                 max_cost_bp=self.args.max_cost_bp,
                 max_loss_usdc=self.args.max_loss_usdc,
             )
-            min_m = max((qa.min_margin or 5.06) * 1.05, 5.5)
+            min_m = max((qa.min_margin or 5.06) + 0.05, 5.1)
             if not qa.ok:
                 cap_m = qa.max_margin if qa.max_margin is not None else (qa.max_notional / lev if qa.max_notional and lev > 0 else None)
                 if cap_m is not None and cap_m * 0.7 >= min_m and margin > cap_m * 0.7:
@@ -2382,9 +2382,9 @@ class ElonTrader:
                 self._finalize_closed_live_position(pos, ex, close_reason=reason)
             return
 
-        if max_notional is not None and max_notional >= 8.0 and rem_notional >= 14.0:
-            slice_usdc = min(self.args.reduce_slice_usdc, round(max_notional * 0.7, 2), rem_notional - 8.5)
-            if slice_usdc >= 6.0:
+        if max_notional is not None and max_notional >= 5.2 and rem_notional >= 10.5:
+            slice_usdc = min(self.args.reduce_slice_usdc, round(max_notional * 0.7, 2), rem_notional - 5.5)
+            if slice_usdc >= 5.0:
                 ok_part, _, part_imp, _ = self._probe_exit_liquidity(slice_usdc, spot)
                 if ok_part:
                     slice_raw = min(abs(raw_delta) - 1, max(1, int(round((slice_usdc / spot) * 1e6))))

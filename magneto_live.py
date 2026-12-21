@@ -2275,7 +2275,7 @@ class MagnetoTrader:
         if rem_notional <= 0:
             return None
         eff_m = min(base_margin, round(rem_notional / self.args.leverage, 2))
-        return eff_m if eff_m >= 5.5 else None
+        return eff_m if eff_m >= 5.1 else None
 
     def _fit_open_quote(self, is_long: bool, spot: float | None, start_margin: float | None = None) -> tuple[QuoteAnalysis | None, float]:
         """Quote open with automatic size shrinking and exit-direction liquidity verification.
@@ -2305,7 +2305,7 @@ class MagnetoTrader:
                 max_loss_usdc=self.args.max_loss_usdc,
             )
 
-            min_m = max((qa.min_margin or 5.05) * 1.05, 5.5)
+            min_m = max((qa.min_margin or 5.05) + 0.05, 5.1)
             # 1. If entry quote rejected due to liquidity/impact/max size, try shrinking margin.
             if not qa.ok:
                 cap_m = qa.max_margin
@@ -2705,9 +2705,9 @@ class MagnetoTrader:
             return
 
         # 2. Full close doesn't fit: check if a partial slice fits right now so we can peel off size!
-        if max_notional is not None and max_notional >= 8.0 and rem_notional >= 14.0:
-            slice_usdc = min(self.args.reduce_slice_usdc, round(max_notional * 0.7, 2), rem_notional - 8.5)
-            if slice_usdc >= 6.0:
+        if max_notional is not None and max_notional >= 5.2 and rem_notional >= 10.5:
+            slice_usdc = min(self.args.reduce_slice_usdc, round(max_notional * 0.7, 2), rem_notional - 5.5)
+            if slice_usdc >= 5.0:
                 ok_part, part_reason, part_imp, _ = self._probe_exit_liquidity(is_long, slice_usdc, spot)
                 if ok_part:
                     slice_raw = min(abs(raw_delta) - 1, max(1, int(round((slice_usdc / spot) * 1e6))))
@@ -2935,8 +2935,8 @@ class MagnetoTrader:
         Returns (can_trade, reason, impact_bp, max_notional).
         """
         assert self.api is not None
-        # Quote requires margin >= min_margin (~5.03 USDC); clamp probe notional to >= 6 USDC.
-        query_notional = max(probe_notional, 6.0)
+        # Quote requires margin >= min_margin (~5.03 USDC); clamp probe notional to >= 5.1 USDC.
+        query_notional = max(probe_notional, 5.1)
         exit_is_long = not pos_is_long
         try:
             raw = self.api.quote_open(
@@ -3034,8 +3034,8 @@ class MagnetoTrader:
 
         can_trade, reason, impact_bp, max_notional = self._probe_exit_liquidity(is_long, probe_size, spot)
         # If desired slice failed only because it's too big for current liquidity, try dynamically shrinking to 70% of max_notional!
-        if not can_trade and max_notional is not None and max_notional >= 8.0 and probe_size > max_notional * 0.7:
-            shrunk = max(6.0, round(max_notional * 0.7, 2))
+        if not can_trade and max_notional is not None and max_notional >= 5.2 and probe_size > max_notional * 0.7:
+            shrunk = max(5.0, round(max_notional * 0.7, 2))
             self.log.info(
                 "Reduce pos=%s: %.2f USDC blocked (%s), retrying smaller slice %.2f USDC (max_notional=%.2f)",
                 pid,
@@ -3061,15 +3061,15 @@ class MagnetoTrader:
             )
             return "waiting", self.args.reduce_check_sec
 
-        # Avoid leaving dust below ~8 USDC after partial reduce: either shrink slice or do full close if it fits.
-        if not want_full_close and (rem_notional - probe_size) < 8.0:
+        # Avoid leaving dust below ~5.5 USDC after partial reduce: either shrink slice or do full close if it fits.
+        if not want_full_close and (rem_notional - probe_size) < 5.5:
             if max_notional is None or rem_notional <= max_notional * 0.9:
                 ok_full, _, full_imp, _ = self._probe_exit_liquidity(is_long, rem_notional, spot)
                 if ok_full:
                     want_full_close = True
                     impact_bp = full_imp
             if not want_full_close:
-                probe_size = max(6.0, rem_notional - 8.5)
+                probe_size = max(5.0, rem_notional - 5.5)
 
         if want_full_close:
             self.log.info(

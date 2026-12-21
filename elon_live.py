@@ -142,6 +142,15 @@ class ApiError(RuntimeError):
         self.body = body
 
 
+def is_uncertain_order_error(exc: ApiError) -> bool:
+    """Return True when an order API failure may have executed on-chain and must be reconciled."""
+    if exc.status in (0, 500, 502, 503, 504):
+        return True
+    if exc.code in ("network_error", "invalid_response_json", "execution_outcome_unknown", "execution_in_progress"):
+        return True
+    return False
+
+
 class BotApiClient:
     def __init__(
         self,
@@ -193,7 +202,12 @@ class BotApiClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = resp.read().decode("utf-8")
-                    return json.loads(raw) if raw else {}
+                    if not raw:
+                        return {}
+                    try:
+                        return json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        raise ApiError(0, "invalid_response_json", f"Truncated or invalid JSON response: {exc}") from None
             except HTTPError as exc:
                 raw_err = ""
                 try:
@@ -237,13 +251,38 @@ class BotApiClient:
         perp_address: str | None = None,
         is_open: bool | None = True,
         limit: int = 100,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"limit": limit, "offset": 0}
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
         if perp_address is not None:
             params["perp_address"] = perp_address
         if is_open is not None:
             params["is_open"] = "true" if is_open else "false"
         return self._request("GET", "/me/positions", params=params, retry_429=True)
+
+    def get_all_positions(
+        self,
+        *,
+        perp_address: str | None = None,
+        is_open: bool | None = True,
+        limit: int = 100,
+        max_pages: int = 20,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        all_items: list[dict[str, Any]] = []
+        offset = 0
+        for _ in range(max_pages):
+            if offset == 0:
+                resp = self.get_positions(perp_address=perp_address, is_open=is_open, limit=limit)
+            else:
+                resp = self.get_positions(perp_address=perp_address, is_open=is_open, limit=limit, offset=offset)
+            items = resp.get("items") or []
+            all_items.extend(items)
+            if not resp.get("has_more"):
+                return all_items, True
+            if not items:
+                return all_items, False
+            offset += len(items)
+        return all_items, False
 
     def get_executions(self, limit: int = 20, offset: int = 0) -> dict[str, Any]:
         return self._request(
@@ -707,9 +746,9 @@ def analyze_quote(
     elif exceeds_liquidity:
         ok = False
         reason = "exceeds_liquidity"
-    elif simulation is not None and simulation != "ok":
+    elif simulation != "ok":
         ok = False
-        reason = f"simulation_{simulation}"
+        reason = f"simulation_{simulation or 'missing'}"
     elif min_margin is not None and margin < min_margin:
         ok = False
         reason = f"below_min_margin:{margin}<{min_margin}"
@@ -719,10 +758,10 @@ def analyze_quote(
     elif max_notional is not None and notional > max_notional:
         ok = False
         reason = f"above_max_notional:{notional}>{max_notional}"
-    elif fill_price is None or fill_price <= 0:
+    elif fill_price is None or fill_price <= 0 or not math.isfinite(fill_price):
         ok = False
         reason = "missing_fill_price"
-    elif est_round_trip_bp is None:
+    elif entry_fee_bp is None or entry_impact_bp is None or est_round_trip_bp is None or not math.isfinite(est_round_trip_bp):
         ok = False
         reason = "unreliable_cost_bound"
     elif est_round_trip_bp > max_cost_bp:
@@ -875,11 +914,37 @@ class TradeStore:
                 status TEXT NOT NULL,
                 est_fee_usdc REAL,
                 realized_pnl_usdc REAL,
+                est_pnl_usdc REAL,
+                settlement_status TEXT DEFAULT 'open',
                 open_raw_json TEXT,
                 close_raw_json TEXT
             );
+            CREATE TABLE IF NOT EXISTS settlements(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                settlement_key TEXT UNIQUE NOT NULL,
+                mode TEXT NOT NULL,
+                position_id TEXT,
+                execution_id INTEGER,
+                action TEXT NOT NULL,
+                settled_ms INTEGER NOT NULL,
+                realized_pnl_usdc REAL,
+                est_pnl_usdc REAL,
+                fee_usdc REAL,
+                funding_usdc REAL,
+                is_confirmed INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                raw_json TEXT
+            );
             """
         )
+        self._migrate_columns()
+
+    def _migrate_columns(self) -> None:
+        with self.conn:
+            existing = {r["name"] for r in self.conn.execute("PRAGMA table_info(positions)").fetchall()}
+            for col, col_type in (("est_pnl_usdc", "REAL"), ("settlement_status", "TEXT DEFAULT 'open'")):
+                if col not in existing:
+                    self.conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_type}")
 
     def close(self) -> None:
         self.conn.close()
@@ -1040,9 +1105,21 @@ class TradeStore:
 
     def get_open_position(self, mode: str) -> sqlite3.Row | None:
         return self.conn.execute(
-            "SELECT * FROM positions WHERE mode=? AND status IN ('open','closing') ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM positions WHERE mode=? AND status IN ('open','closing','verifying') ORDER BY id DESC LIMIT 1",
             (mode,),
         ).fetchone()
+
+    def get_pending_settlement_positions(self, mode: str) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT * FROM positions WHERE mode=? AND status='pending_settlement' ORDER BY id ASC",
+                (mode,),
+            ).fetchall()
+        )
+
+    def mark_position_status(self, row_id: int, status: str) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE positions SET status=? WHERE id=?", (status, row_id))
 
     def last_closed_ms(self, mode: str) -> int | None:
         row = self.conn.execute(
@@ -1116,54 +1193,153 @@ class TradeStore:
         close_tx_hash: str | None,
         realized_pnl_usdc: float | None,
         close_raw: Any = None,
+        settled_ms: int | None = None,
+        est_pnl_usdc: float | None = None,
+        settlement_confirmed: bool = True,
+        settlement_key: str | None = None,
+        execution_id: int | None = None,
+        fee_usdc: float | None = None,
+        funding_usdc: float | None = None,
     ) -> None:
+        t = now_ms() if settled_ms is None else settled_ms
+        pos = self.conn.execute("SELECT mode, position_id FROM positions WHERE id=?", (row_id,)).fetchone()
+        new_status = "closed" if settlement_confirmed else "pending_settlement"
+        sett_status = "settled" if settlement_confirmed else "pending"
         with self.conn:
             self.conn.execute(
-                "UPDATE positions SET status='closed', volume_usdc=notional*2.0, close_reason=?, "
+                "UPDATE positions SET status=?, settlement_status=?, volume_usdc=notional*2.0, close_reason=?, "
                 "exit_price=?, close_tx_hash=COALESCE(?, close_tx_hash), closed_ms=?, "
-                "realized_pnl_usdc=?, close_raw_json=COALESCE(?, close_raw_json) WHERE id=?",
+                "realized_pnl_usdc=?, est_pnl_usdc=COALESCE(?, est_pnl_usdc), "
+                "close_raw_json=COALESCE(?, close_raw_json) WHERE id=?",
                 (
+                    new_status,
+                    sett_status,
                     close_reason,
                     exit_price,
                     close_tx_hash,
-                    now_ms(),
+                    t,
                     realized_pnl_usdc,
+                    est_pnl_usdc,
                     json.dumps(close_raw, ensure_ascii=False, separators=(",", ":")) if close_raw is not None else None,
                     row_id,
                 ),
             )
+            if pos is not None:
+                skey = settlement_key or (f"exec:{execution_id}" if execution_id is not None else f"posrow:{row_id}:close")
+                if settlement_confirmed:
+                    self.conn.execute(
+                        "INSERT INTO settlements(settlement_key,mode,position_id,execution_id,action,"
+                        "settled_ms,realized_pnl_usdc,est_pnl_usdc,fee_usdc,funding_usdc,"
+                        "is_confirmed,source,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(settlement_key) DO UPDATE SET "
+                        "settled_ms=excluded.settled_ms, realized_pnl_usdc=excluded.realized_pnl_usdc, "
+                        "est_pnl_usdc=COALESCE(excluded.est_pnl_usdc, settlements.est_pnl_usdc), "
+                        "fee_usdc=COALESCE(excluded.fee_usdc, settlements.fee_usdc), "
+                        "funding_usdc=COALESCE(excluded.funding_usdc, settlements.funding_usdc), "
+                        "is_confirmed=1, raw_json=COALESCE(excluded.raw_json, settlements.raw_json)",
+                        (
+                            skey,
+                            pos["mode"],
+                            pos["position_id"],
+                            execution_id,
+                            "close",
+                            t,
+                            realized_pnl_usdc,
+                            est_pnl_usdc,
+                            fee_usdc,
+                            funding_usdc,
+                            1,
+                            "close",
+                            json.dumps(close_raw, ensure_ascii=False, separators=(",", ":")) if close_raw is not None else None,
+                        ),
+                    )
+                else:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO settlements(settlement_key,mode,position_id,execution_id,action,"
+                        "settled_ms,realized_pnl_usdc,est_pnl_usdc,fee_usdc,funding_usdc,"
+                        "is_confirmed,source,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            skey,
+                            pos["mode"],
+                            pos["position_id"],
+                            execution_id,
+                            "close",
+                            t,
+                            None,
+                            est_pnl_usdc,
+                            fee_usdc,
+                            funding_usdc,
+                            0,
+                            "pending_close",
+                            json.dumps(close_raw, ensure_ascii=False, separators=(",", ":")) if close_raw is not None else None,
+                        ),
+                    )
 
-    def stats(self, mode: str | None = None, since_ms: int | None = None) -> dict[str, Any]:
-        clauses: list[str] = []
-        params: list[Any] = []
+    def stats(
+        self, mode: str | None = None, since_ms: int | None = None, until_ms: int | None = None
+    ) -> dict[str, Any]:
+        """Return stats: opened exposure by opened_ms, realized PnL by settlements.settled_ms."""
+        p_clauses: list[str] = []
+        p_params: list[Any] = []
+        s_clauses: list[str] = []
+        s_params: list[Any] = []
         if mode is not None:
-            clauses.append("mode=?")
-            params.append(mode)
+            p_clauses.append("mode=?")
+            p_params.append(mode)
+            s_clauses.append("mode=?")
+            s_params.append(mode)
         if since_ms is not None:
-            clauses.append("opened_ms>=?")
-            params.append(since_ms)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            p_clauses.append("opened_ms>=?")
+            p_params.append(since_ms)
+            s_clauses.append("settled_ms>=?")
+            s_params.append(since_ms)
+        if until_ms is not None:
+            p_clauses.append("opened_ms<?")
+            p_params.append(until_ms)
+            s_clauses.append("settled_ms<?")
+            s_params.append(until_ms)
+        p_where = ("WHERE " + " AND ".join(p_clauses)) if p_clauses else ""
+        s_where = ("WHERE " + " AND ".join(s_clauses)) if s_clauses else ""
+
         rows = self.conn.execute(
-            f"SELECT status, notional, volume_usdc, realized_pnl_usdc, est_fee_usdc FROM positions {where}",
-            params,
+            f"SELECT status, notional, volume_usdc, est_fee_usdc FROM positions {p_where}",
+            p_params,
         ).fetchall()
-        closed = [r for r in rows if r["status"] == "closed"]
-        pnls = [r["realized_pnl_usdc"] for r in closed if r["realized_pnl_usdc"] is not None]
+        sett_rows = self.conn.execute(
+            f"SELECT realized_pnl_usdc, is_confirmed FROM settlements {s_where}",
+            s_params,
+        ).fetchall()
+        confirmed_pnls = [
+            r["realized_pnl_usdc"]
+            for r in sett_rows
+            if r["is_confirmed"] == 1 and r["realized_pnl_usdc"] is not None
+        ]
+        pending_pos = self.conn.execute(
+            "SELECT count(*) AS c FROM positions WHERE status='pending_settlement'"
+            + (" AND mode=?" if mode is not None else ""),
+            (mode,) if mode is not None else (),
+        ).fetchone()["c"]
+        unconfirmed_sett = self.conn.execute(
+            "SELECT count(*) AS c FROM settlements WHERE is_confirmed=0"
+            + (" AND mode=?" if mode is not None else ""),
+            (mode,) if mode is not None else (),
+        ).fetchone()["c"]
         opened_notional = sum(r["notional"] or 0.0 for r in rows)
         total_vol = sum(r["volume_usdc"] or 0.0 for r in rows)
-        realized = sum(pnls)
+        realized = sum(confirmed_pnls)
         wear_per_1k = (-realized / total_vol * 1000.0) if total_vol > 0 else None
         return {
             "trades": len(rows),
-            "open": sum(1 for r in rows if r["status"] in ("open", "closing")),
-            "closed": len(closed),
-            "wins": sum(1 for x in pnls if x > 0),
-            "losses": sum(1 for x in pnls if x < 0),
+            "open": sum(1 for r in rows if r["status"] in ("open", "closing", "verifying")),
+            "closed": len(confirmed_pnls),
+            "wins": sum(1 for x in confirmed_pnls if x > 0),
+            "losses": sum(1 for x in confirmed_pnls if x < 0),
             "opened_notional_usdc": round(opened_notional, 2),
             "total_volume_usdc": round(total_vol, 2),
             "realized_pnl_usdc": round(realized, 4),
             "est_fees_usdc": round(sum(r["est_fee_usdc"] or 0.0 for r in rows), 4),
             "net_wear_per_1k_vol_usdc": round(wear_per_1k, 4) if wear_per_1k is not None else None,
+            "unconfirmed_settlements": int(pending_pos) + int(unconfirmed_sett),
         }
 
 
@@ -1190,6 +1366,7 @@ class ElonTrader:
         self.mode = "live" if args.live else "sim"
         self.confirm_fn = confirm_fn or self._default_confirm
         self.halted_reason: str | None = None
+        self.trading_address: str = (store.get_meta("trading_address") or "").lower()
         self.session_trades = 0
         self.startup_ms = now_ms()
         self.last_seen_ms = parse_int(store.get_meta("last_seen_ms")) or self.startup_ms
@@ -1232,6 +1409,9 @@ class ElonTrader:
         scopes = set(key_info.get("scopes") or [])
         can_trade = bool(me.get("can_trade"))
         trading_addr = me.get("trading_address")
+        if trading_addr:
+            self.trading_address = str(trading_addr).lower()
+            self.store.set_meta("trading_address", self.trading_address)
         approved = me.get("approved_markets")
 
         self.log.info(
@@ -1377,9 +1557,79 @@ class ElonTrader:
 
     # -- Live Reconciliation -----------------------------------------------
 
+    def _position_matches_account(self, pos_obj: dict[str, Any], pid: str | None = None) -> bool:
+        if pid is not None and str(pos_obj.get("id")) != str(pid):
+            return False
+        p_addr = (pos_obj.get("perp_address") or "").lower()
+        if p_addr and p_addr != self.address:
+            return False
+        holder = (pos_obj.get("holder") or "").lower()
+        if self.trading_address and holder and holder != self.trading_address:
+            return False
+        return True
+
+    @staticmethod
+    def _has_explicit_close_evidence(pos_obj: dict[str, Any] | None) -> bool:
+        if not isinstance(pos_obj, dict):
+            return False
+        return bool(
+            pos_obj.get("is_closed") is True
+            or pos_obj.get("was_liquidated") is True
+            or pos_obj.get("close_timestamp") is not None
+        )
+
+    @staticmethod
+    def _extract_settlement(closed_pos: dict[str, Any] | None, ex: dict[str, Any] | None) -> dict[str, Any]:
+        confirmed_pnl: float | None = None
+        fee_usdc: float | None = None
+        funding_usdc: float | None = None
+        est_pnl: float | None = None
+        settled_ms: int | None = None
+        for src in (ex, closed_pos):
+            if not isinstance(src, dict):
+                continue
+            if confirmed_pnl is None:
+                confirmed_pnl = _pick_float(src, "realized_pnl", "settled_pnl", "net_pnl", "realized_pnl_usdc")
+                if confirmed_pnl is None and isinstance(src.get("settlement"), dict):
+                    confirmed_pnl = _pick_float(src["settlement"], "realized_pnl", "net_pnl", "settled_pnl")
+            if fee_usdc is None:
+                fee_usdc = _pick_float(src, "fee_usdc", "fee_usd", "total_fee", "fee")
+            if funding_usdc is None:
+                funding_usdc = _pick_float(src, "funding_pnl", "funding_usdc", "cumulative_funding", "funding")
+        if isinstance(closed_pos, dict):
+            eff = parse_float(closed_pos.get("effective_margin"))
+            m = parse_float(closed_pos.get("margin"))
+            if eff is not None and m is not None:
+                est_pnl = eff - m
+            elif parse_float(closed_pos.get("unrealized_pnl")) is not None:
+                est_pnl = parse_float(closed_pos.get("unrealized_pnl"))
+            ct = parse_int(closed_pos.get("close_timestamp"))
+            if ct is not None and ct > 0:
+                settled_ms = ct * 1000 if ct < 10**12 else ct
+        if settled_ms is None and isinstance(ex, dict) and isinstance(ex.get("updated_at"), str):
+            try:
+                dt = datetime.fromisoformat(ex["updated_at"].replace("Z", "+00:00"))
+                settled_ms = int(dt.timestamp() * 1000)
+            except ValueError:
+                settled_ms = None
+        return {
+            "confirmed": confirmed_pnl is not None,
+            "realized_pnl_usdc": confirmed_pnl,
+            "est_pnl_usdc": est_pnl,
+            "fee_usdc": fee_usdc,
+            "funding_usdc": funding_usdc,
+            "settled_ms": settled_ms or now_ms(),
+        }
+
     def reconcile_live(self) -> bool:
         if not self.api:
             self.halted_reason = "missing_api_client"
+            return False
+
+        try:
+            exch_positions, open_complete = self.api.get_all_positions(perp_address=self.address, is_open=True)
+        except ApiError as exc:
+            self.log.warning("Reconcile failed to query open positions: %s (preserving local state)", exc)
             return False
 
         unresolved = self.store.unresolved_intents("live")
@@ -1393,142 +1643,195 @@ class ElonTrader:
                 except ApiError as exc:
                     self.log.warning("Failed to fetch execution %s: %s", intent["execution_id"], exc)
             if ex is None:
-                if executions_cache is None:
-                    executions_cache = (self.api.get_executions(limit=50).get("items")) or []
-                ex = next((e for e in executions_cache if e.get("idempotency_key") == ikey), None)
+                try:
+                    if executions_cache is None:
+                        executions_cache = (self.api.get_executions(limit=50).get("items")) or []
+                    ex = next((e for e in executions_cache if e.get("idempotency_key") == ikey), None)
+                except ApiError as exc:
+                    self.log.warning("Failed to list executions for %s: %s", ikey, exc)
+                    return False
 
             if ex is not None:
                 st = ex.get("status", "unknown")
+                ex_pid = str(ex["position_id"]) if ex.get("position_id") is not None else None
                 self.store.update_intent(
                     ikey,
                     status=st,
                     execution_id=parse_int(ex.get("id")),
                     user_op_hash=ex.get("user_op_hash"),
                     tx_hash=ex.get("tx_hash"),
-                    position_id=str(ex["position_id"]) if ex.get("position_id") is not None else None,
+                    position_id=ex_pid,
                     response=ex,
                     error=ex.get("error"),
                 )
                 if intent["action"] == "open_taker" and st == "succeeded":
-                    self._ensure_position_from_execution(intent, ex)
+                    matched_pos = next(
+                        (p for p in exch_positions if ex_pid and self._position_matches_account(p, ex_pid)),
+                        None,
+                    )
+                    self._ensure_position_from_execution(intent, ex, matched_pos)
                 elif intent["action"] == "close" and st == "succeeded":
                     pos = self.store.get_open_position("live")
-                    if pos and pos["close_idempotency_key"] == ikey:
+                    if pos and (pos["close_idempotency_key"] == ikey or str(pos["position_id"]) == str(intent["position_id"])):
                         self._finalize_closed_live_position(pos, ex, close_reason="reconciled_close")
                 elif st in ("pending", "unknown"):
                     self.log.warning("Intent %s still %s on exchange; blocking new opens", ikey, st)
                     return False
             elif intent["status"] == "created":
                 self.store.update_intent(ikey, status="failed", error="never_sent_before_restart")
+            elif intent["action"] == "open_taker" and intent["position_id"]:
+                matched_pos = next(
+                    (p for p in exch_positions if self._position_matches_account(p, str(intent["position_id"]))),
+                    None,
+                )
+                if matched_pos is not None:
+                    self._ensure_position_from_execution(intent, {"position_id": intent["position_id"]}, matched_pos)
+            else:
+                self.log.warning("Intent %s (%s) not yet visible in /trade/executions; refusing loose claim", ikey, intent["status"])
 
-        exch_positions = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
+        for ppos in self.store.get_pending_settlement_positions("live"):
+            self._finalize_closed_live_position(ppos, None, close_reason=ppos["close_reason"] or "reconciled_settlement")
+
         local_pos = self.store.get_open_position("live")
+        if not open_complete:
+            if local_pos is not None and local_pos["status"] != "verifying":
+                self.store.mark_position_status(local_pos["id"], "verifying")
+            return False
 
         if local_pos is None and exch_positions:
-            for intent in self.store.unresolved_intents("live"):
-                if intent["action"] == "open_taker" and len(exch_positions) == 1:
-                    ep = exch_positions[0]
-                    req = json.loads(intent["request_json"])
-                    if bool(ep.get("is_long")) == bool(req.get("is_long")):
-                        self.store.update_intent(intent["idempotency_key"], status="succeeded", position_id=str(ep.get("id")))
-                        opened = int(ep.get("open_timestamp") or (intent["created_ms"] // 1000)) * 1000
-                        self.store.create_position(
-                            mode="live",
-                            trigger="recovered",
-                            position_id=str(ep.get("id")),
-                            open_idempotency_key=intent["idempotency_key"],
-                            signal_id=intent["signal_id"],
-                            margin=parse_float(ep.get("margin")) or float(req["margin"]),
-                            leverage=float(req["leverage"]),
-                            perp_delta=parse_float(ep.get("perp_delta")),
-                            entry_price=decode_x96_price(ep.get("avg_entry_amm_price_x96")),
-                            open_tx_hash=intent["tx_hash"],
-                            opened_ms=opened,
-                            min_exit_ms=opened + self.args.min_hold_sec * 1000,
-                            deadline_ms=opened + self.args.hold_sec * 1000,
-                            est_fee_usdc=None,
-                            open_raw=ep,
-                        )
-                        self.log.warning("Recovered open position id=%s from timed-out intent %s", ep.get("id"), intent["idempotency_key"])
-                        return False
-
             ids = [str(p.get("id")) for p in exch_positions]
             self.halted_reason = f"unknown_open_positions:{','.join(ids)}"
-            self.log.error("HALT: Found untracked open %s position(s): %s. Use --close-position <id>.", TICKER, ids)
+            self.log.error("HALT: Found untracked/manual open %s position(s): %s. Will NOT auto-claim or auto-close.", TICKER, ids)
             return False
 
         if local_pos is not None:
             pid = local_pos["position_id"]
-            if not any(str(p.get("id")) == str(pid) for p in exch_positions):
-                self._finalize_closed_live_position(local_pos, None, close_reason="closed_on_exchange")
-                return True
-            return False
+            if any(self._position_matches_account(p, pid) for p in exch_positions):
+                if local_pos["status"] == "verifying":
+                    self.store.mark_position_status(local_pos["id"], "open")
+                return False
+            try:
+                closed_items, closed_complete = self.api.get_all_positions(perp_address=self.address, is_open=False)
+            except ApiError as exc:
+                self.store.mark_position_status(local_pos["id"], "verifying")
+                self.log.warning("Failed to query closed history for pos %s: %s", pid, exc)
+                return False
+            closed_match = next(
+                (p for p in closed_items if self._position_matches_account(p, pid) and self._has_explicit_close_evidence(p)),
+                None,
+            )
+            if closed_match is None:
+                if local_pos["status"] != "verifying":
+                    self.store.mark_position_status(local_pos["id"], "verifying")
+                self.log.warning("Position %s missing from open & closed pages (closed_complete=%s); staying verifying", pid, closed_complete)
+                return False
+            reason = "liquidated" if closed_match.get("was_liquidated") else "closed_on_exchange"
+            self._finalize_closed_live_position(local_pos, None, close_reason=reason, closed_pos=closed_match)
+            return self.store.get_open_position("live") is None and not self.store.get_pending_settlement_positions("live")
 
-        if self.store.unresolved_intents("live"):
+        if self.store.unresolved_intents("live") or self.store.get_pending_settlement_positions("live"):
             return False
         return self.halted_reason is None
 
-    def _ensure_position_from_execution(self, intent: sqlite3.Row, ex: dict[str, Any]) -> None:
+    def _ensure_position_from_execution(
+        self, intent: sqlite3.Row, ex: dict[str, Any], exch_pos: dict[str, Any] | None = None
+    ) -> None:
         if self.store.get_open_position("live") is not None:
             return
         req = json.loads(intent["request_json"])
         pid = str(ex["position_id"]) if ex.get("position_id") is not None else None
+        if not pid:
+            return
         opened = intent["created_ms"]
+        if exch_pos and exch_pos.get("open_timestamp"):
+            ts = parse_int(exch_pos.get("open_timestamp"))
+            if ts:
+                opened = ts * 1000 if ts < 10**12 else ts
         self.store.create_position(
             mode="live",
             trigger="recovered",
             position_id=pid,
             open_idempotency_key=intent["idempotency_key"],
             signal_id=intent["signal_id"],
-            margin=float(req["margin"]),
+            margin=(parse_float(exch_pos.get("margin")) if exch_pos else None) or float(req["margin"]),
             leverage=float(req["leverage"]),
-            perp_delta=None,
-            entry_price=None,
-            open_tx_hash=ex.get("tx_hash"),
+            perp_delta=parse_float(exch_pos.get("perp_delta")) if exch_pos else None,
+            entry_price=decode_x96_price(exch_pos.get("avg_entry_amm_price_x96")) if exch_pos else None,
+            open_tx_hash=ex.get("tx_hash") or intent["tx_hash"],
             opened_ms=opened,
             min_exit_ms=opened + self.args.min_hold_sec * 1000,
             deadline_ms=opened + self.args.hold_sec * 1000,
             est_fee_usdc=None,
-            open_raw=ex,
+            open_raw={"execution": ex, "position": exch_pos},
         )
+        self.session_trades = max(self.session_trades, 1)
 
     def _finalize_closed_live_position(
-        self, pos: sqlite3.Row, ex: dict[str, Any] | None, close_reason: str
+        self,
+        pos: sqlite3.Row,
+        ex: dict[str, Any] | None,
+        close_reason: str,
+        closed_pos: dict[str, Any] | None = None,
     ) -> None:
         assert self.api is not None
         pid = pos["position_id"]
-        exch_open = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
-        if any(str(p.get("id")) == str(pid) for p in exch_open):
-            self.log.error("Position %s still open after close execution!", pid)
+        if closed_pos is None:
+            try:
+                exch_open, open_complete = self.api.get_all_positions(perp_address=self.address, is_open=True)
+            except ApiError as exc:
+                self.store.mark_position_status(pos["id"], "verifying")
+                self.log.warning("Could not verify open positions after close for %s: %s", pid, exc)
+                return
+            if any(self._position_matches_account(p, pid) for p in exch_open):
+                self.log.error("Position %s still open after close execution!", pid)
+                return
+            if not open_complete:
+                self.store.mark_position_status(pos["id"], "verifying")
+                return
+            try:
+                closed_items, _ = self.api.get_all_positions(perp_address=self.address, is_open=False)
+            except ApiError as exc:
+                self.store.mark_position_status(pos["id"], "verifying")
+                self.log.warning("Could not fetch closed history for %s: %s", pid, exc)
+                return
+            closed_pos = next(
+                (p for p in closed_items if self._position_matches_account(p, pid) and self._has_explicit_close_evidence(p)),
+                None,
+            )
+
+        if closed_pos is None:
+            self.store.mark_position_status(pos["id"], "verifying")
+            self.log.warning("Close for pos %s not yet reflected in closed history; staying verifying", pid)
             return
-        closed_resp = self.api.get_positions(perp_address=self.address, is_open=False, limit=20)
-        closed_pos = next((p for p in (closed_resp.get("items") or []) if str(p.get("id")) == str(pid)), None)
-        exit_price = parse_float(closed_pos.get("spot_price")) if closed_pos else None
-        pnl = None
-        if closed_pos:
-            eff = parse_float(closed_pos.get("effective_margin"))
-            m = parse_float(closed_pos.get("margin"))
-            if eff is not None and m is not None:
-                pnl = eff - m
-            elif parse_float(closed_pos.get("unrealized_pnl")) is not None:
-                pnl = parse_float(closed_pos.get("unrealized_pnl"))
-        if closed_pos and closed_pos.get("was_liquidated"):
+
+        if closed_pos.get("was_liquidated"):
             close_reason = "liquidated"
+        sett = self._extract_settlement(closed_pos, ex)
+        exit_price = parse_float(closed_pos.get("spot_price"))
+        exec_id = parse_int(ex.get("id")) if isinstance(ex, dict) else None
         self.store.mark_position_closed(
             pos["id"],
             close_reason=close_reason,
             exit_price=exit_price,
-            close_tx_hash=ex.get("tx_hash") if ex else None,
-            realized_pnl_usdc=pnl,
+            close_tx_hash=ex.get("tx_hash") if isinstance(ex, dict) else None,
+            realized_pnl_usdc=sett["realized_pnl_usdc"],
+            est_pnl_usdc=sett["est_pnl_usdc"],
+            settled_ms=sett["settled_ms"],
+            settlement_confirmed=sett["confirmed"],
+            settlement_key=f"pos:{pid}:close",
+            execution_id=exec_id,
+            fee_usdc=sett["fee_usdc"],
+            funding_usdc=sett["funding_usdc"],
             close_raw={"execution": ex, "position": closed_pos},
         )
         self.log.info(
-            "CLOSED LIVE pos=%s reason=%s vol=%.2f USDC tx=%s pnl=%s",
+            "CLOSED LIVE pos=%s reason=%s confirmed=%s vol=%.2f USDC realized_pnl=%s (est=%s)",
             pid,
             close_reason,
+            sett["confirmed"],
             pos["notional"] * 2.0,
-            ex.get("tx_hash") if ex else None,
-            pnl,
+            sett["realized_pnl_usdc"],
+            sett["est_pnl_usdc"],
         )
 
     # -- Open & Close Execution --------------------------------------------
@@ -1668,9 +1971,11 @@ class ElonTrader:
         if would_revert:
             rv = would_revert.get("code") if isinstance(would_revert, dict) else str(would_revert)
             return False, f"would_revert:{rv}", impact_bp, max_notional
-        if sim is not None and sim != "ok":
-            return False, f"simulation_{sim}", impact_bp, max_notional
-        if impact_bp is not None and impact_bp > self.args.max_exit_impact_bp:
+        if sim != "ok":
+            return False, f"simulation_{sim or 'missing'}", impact_bp, max_notional
+        if fill_price is None or fill_price <= 0 or impact_bp is None or not math.isfinite(impact_bp):
+            return False, "missing_exit_fill_price", impact_bp, max_notional
+        if impact_bp > self.args.max_exit_impact_bp:
             return False, f"impact_too_high:{impact_bp:.2f}bp>{self.args.max_exit_impact_bp:.2f}bp", impact_bp, max_notional
         return True, "ok", impact_bp, max_notional
 
@@ -1793,6 +2098,16 @@ class ElonTrader:
         if not self.reconcile_live():
             self.log.error("LIVE aborted before send: reconciliation blocked new open")
             return
+        # P1-3: Re-verify quote TTL, signal freshness, and budget after reconcile.
+        if (now_ms() - quote_t) > self.args.quote_ttl_ms:
+            self.log.warning("LIVE aborted before send: quote expired after reconcile")
+            return
+        if (now_ms() - seen_ms) > self.args.max_lag_ms:
+            self.log.warning("LIVE aborted before send: signal became stale")
+            return
+        if self._effective_margin_for_daily_budget(eff_margin) is None:
+            self.log.warning("LIVE aborted before send: daily budget/loss limit reached")
+            return
 
         ikey = f"elon-open-{signal_id}-{uuid.uuid4().hex[:12]}"
         req_payload = {
@@ -1818,7 +2133,7 @@ class ElonTrader:
                 self.address, True, eff_margin, self.args.leverage, self.args.slippage_pct, ikey
             )
         except ApiError as exc:
-            if exc.status in (0, 504):
+            if is_uncertain_order_error(exc):
                 self.store.update_intent(ikey, status="unknown", error=str(exc))
                 self.log.error("LIVE open outcome UNKNOWN (%s) key=%s. Reconciling.", exc, ikey)
                 self.reconcile_live()
@@ -1939,22 +2254,32 @@ class ElonTrader:
         reason: str | None = None
 
         try:
-            items = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
-            exch_pos = next((p for p in items if str(p.get("id")) == str(pid)), None)
-            if exch_pos is None:
+            items, open_complete = self.api.get_all_positions(perp_address=self.address, is_open=True)
+            exch_pos = next((p for p in items if self._position_matches_account(p, pid)), None)
+            if exch_pos is not None:
+                if pos["status"] == "verifying":
+                    self.store.mark_position_status(pos["id"], "open")
+                eff = parse_float(exch_pos.get("effective_margin"))
+                margin = parse_float(exch_pos.get("margin")) or pos["margin"]
+                upnl = parse_float(exch_pos.get("unrealized_pnl"))
+                loss_metric = (eff - margin) if eff is not None else upnl
+                if loss_metric is not None and loss_metric <= -self.args.max_loss_usdc:
+                    reason = f"stop_loss:{loss_metric:.4f}"
+            elif open_complete:
                 self._finalize_closed_live_position(pos, None, close_reason="closed_externally")
-                return
-            eff = parse_float(exch_pos.get("effective_margin"))
-            margin = parse_float(exch_pos.get("margin")) or pos["margin"]
-            upnl = parse_float(exch_pos.get("unrealized_pnl"))
-            loss_metric = (eff - margin) if eff is not None else upnl
-            if loss_metric is not None and loss_metric <= -self.args.max_loss_usdc:
-                reason = f"stop_loss:{loss_metric:.4f}"
+                if self.store.get_open_position("live") is None:
+                    return
+            else:
+                self.store.mark_position_status(pos["id"], "verifying")
         except ApiError as exc:
             self.log.warning("Position poll failed while holding %s: %s", pid, exc)
 
         if reason is None and t >= pos["min_exit_ms"]:
-            tick = self.reader.latest_tick()
+            try:
+                tick = self.reader.latest_tick()
+            except (sqlite3.Error, OSError) as exc:
+                self.log.warning("Recorder DB unavailable while managing exit for %s (hard timeout/stop still active): %s", pid, exc)
+                tick = None
             if tick is not None and (t - tick.received_ms) <= self.args.max_lag_ms:
                 if self.args.exit_on_converged and tick.spot >= tick.idx:
                     reason = "converged"
@@ -2000,7 +2325,7 @@ class ElonTrader:
         try:
             ex = self.api.close_position(self.address, pid, self.args.close_slippage_pct, ikey)
         except ApiError as exc:
-            st = "unknown" if exc.status in (0, 504) else "failed"
+            st = "unknown" if is_uncertain_order_error(exc) else "failed"
             self.store.update_intent(ikey, status=st, error=str(exc), response=exc.body)
             self.halted_reason = f"close_{st}:{pid}"
             self.log.error(
@@ -2050,7 +2375,7 @@ class ElonTrader:
         try:
             ex = self.api.close_position(self.address, position_id, self.args.close_slippage_pct, ikey)
         except ApiError as exc:
-            self.store.update_intent(ikey, status="unknown" if exc.status in (0, 504) else "failed", error=str(exc), response=exc.body)
+            self.store.update_intent(ikey, status="unknown" if is_uncertain_order_error(exc) else "failed", error=str(exc), response=exc.body)
             self.log.error("Manual close failed: %s", exc)
             return 1
         self.store.update_intent(ikey, status=ex.get("status", "unknown"), execution_id=parse_int(ex.get("id")), tx_hash=ex.get("tx_hash"), response=ex, error=ex.get("error"))
@@ -2089,7 +2414,13 @@ class ElonTrader:
         if last_close is not None and (t - last_close) < self.args.cooldown_sec * 1000:
             return True
 
-        day = self.store.stats(self.mode, since_ms=utc_day_start_ms(t))
+        day_start = utc_day_start_ms(t)
+        day = self.store.stats(self.mode, since_ms=day_start, until_ms=day_start + 86_400_000)
+        if day.get("unconfirmed_settlements", 0) > 0:
+            self.log.warning("Blocking new opens: %d unconfirmed settlement(s) pending.", day["unconfirmed_settlements"])
+            if self.mode == "live":
+                self.reconcile_live()
+            return True
         if day["realized_pnl_usdc"] <= -self.args.daily_loss_limit:
             self.halted_reason = f"daily_loss_limit:{day['realized_pnl_usdc']:.4f}"
             self.log.error("Daily loss limit reached (%.4f <= -%.2f); stopping.", day["realized_pnl_usdc"], self.args.daily_loss_limit)
@@ -2113,16 +2444,29 @@ class ElonTrader:
         if self.mode == "live" and not self.reconcile_live():
             return True
 
-        # 1. Check new XTracker post batches.
-        last_ok_poll = self.reader.latest_ok_poll_ms()
+        # 1. Check new XTracker post batches (DB failures block new opens only).
+        try:
+            last_ok_poll = self.reader.latest_ok_poll_ms()
+        except (sqlite3.Error, OSError) as exc:
+            self.log.warning("Recorder DB read failed (blocking new opens): %s", exc)
+            return True
         if last_ok_poll is not None and (t - last_ok_poll) <= self.args.max_poll_age_ms:
-            for batch in self.reader.new_post_batches(self.last_seen_ms):
+            try:
+                batches = self.reader.new_post_batches(self.last_seen_ms)
+            except (sqlite3.Error, OSError) as exc:
+                self.log.warning("Recorder DB batch read failed: %s", exc)
+                return True
+            for batch in batches:
                 self.last_seen_ms = max(self.last_seen_ms, batch.seen_ms)
                 self.store.set_meta("last_seen_ms", str(self.last_seen_ms))
                 if self.store.any_event_processed(batch.event_ids):
                     continue
-                tick = self.reader.tick_at_or_before(batch.seen_ms)
-                hist = self.reader.recent_index_history(batch.seen_ms - 90_000, batch.seen_ms)
+                try:
+                    tick = self.reader.tick_at_or_before(batch.seen_ms)
+                    hist = self.reader.recent_index_history(batch.seen_ms - 90_000, batch.seen_ms)
+                except (sqlite3.Error, OSError) as exc:
+                    self.log.warning("Recorder DB tick/history read failed: %s", exc)
+                    return True
                 dec = evaluate_post_signal(
                     batch,
                     tick,
@@ -2155,7 +2499,11 @@ class ElonTrader:
 
         # 2. Optional compliant basis-discount + negative-funding carry signal (for volume profile).
         if self.args.enable_basis_carry and self.store.get_open_position(self.mode) is None:
-            tick = self.reader.latest_tick()
+            try:
+                tick = self.reader.latest_tick()
+            except (sqlite3.Error, OSError) as exc:
+                self.log.warning("Recorder DB latest_tick failed: %s", exc)
+                return True
             dec = evaluate_basis_carry_signal(
                 tick,
                 now_t=now_ms(),
@@ -2179,9 +2527,12 @@ class ElonTrader:
         return True
 
     def run_loop(self) -> int:
-        if not self.reader.db_path.exists():
+        has_open = self.store.get_open_position(self.mode) is not None
+        if not self.reader.db_path.exists() and not has_open:
             self.log.error("Recorder DB not found: %s", self.reader.db_path)
             return 1
+        if not self.reader.db_path.exists() and has_open:
+            self.log.warning("Recorder DB missing (%s), but an open position exists: continuing exit management only!", self.reader.db_path)
         if self.mode == "live":
             self.verify_market_and_account(require_trade_scope=True)
             self.reconcile_live()

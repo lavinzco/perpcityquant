@@ -1,14 +1,14 @@
 """Unit tests for magneto_live.py. Uses local SQLite and mock API; never sends live orders."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import magneto_live as ml
 
@@ -166,10 +166,13 @@ class MagnetoLiveTests(unittest.TestCase):
             },
         }
         api.get_positions.return_value = {"items": [], "total": 0, "has_more": False}
+        api.get_all_positions.side_effect = lambda **kw: ml.BotApiClient.get_all_positions(api, **kw)
         api.get_executions.return_value = {"items": [], "total": 0, "has_more": False}
         api.quote_open.return_value = {
             "simulation": "ok",
             "would_revert": None,
+            "exceeds_liquidity": False,
+            "fee_rate": 0.0051,
             "fill_price": spot * 1.0005,
             "perp_delta": 10.0 / (spot * 1.0005),
             "opening_fee": 0.05,
@@ -352,7 +355,7 @@ class MagnetoLiveTests(unittest.TestCase):
         self.assertFalse(qa_liq.ok)
         self.assertEqual(qa_liq.reason, "exceeds_liquidity")
 
-    # 4. Open timeout (504/network) that actually filled on-chain -> reconciled into open position
+    # 4. Open timeout (504/network) that actually filled on-chain -> reconciled via execution into open position
     def test_open_timeout_filled_on_chain_reconciled(self) -> None:
         t = ml.now_ms()
         insert_poll(self.rec_conn, t - 1000)
@@ -360,9 +363,13 @@ class MagnetoLiveTests(unittest.TestCase):
         insert_obs(self.rec_conn, "19/timeout-1", t - 60_000, t, 101.0)
 
         api = self._mock_api(spot=99.0, idx=100.0, rate=-0.01)
-        # Simulate 504 unknown outcome on POST /trade/open
-        api.open_position.side_effect = ml.ApiError(504, "execution_outcome_unknown", "timeout")
-        # After timeout, /me/positions reveals the position DID open on-chain!
+        captured_key: dict[str, str] = {}
+
+        def _fail_open(*args, **kwargs):
+            captured_key["ikey"] = args[5]
+            raise ml.ApiError(504, "execution_outcome_unknown", "timeout")
+
+        api.open_position.side_effect = _fail_open
         opened_pos = {
             "id": 42,
             "open_timestamp": t // 1000,
@@ -375,12 +382,27 @@ class MagnetoLiveTests(unittest.TestCase):
             "unrealized_pnl": "0.0",
             "effective_margin": "10.0",
         }
-        # First reconcile (pre-open) returns empty; post-timeout reconcile returns the filled position.
         api.get_positions.side_effect = [
             {"items": [], "total": 0, "has_more": False},  # step() reconcile
             {"items": [], "total": 0, "has_more": False},  # _open_live pre-send reconcile
             {"items": [opened_pos], "total": 1, "has_more": False},  # post-504 reconcile
         ]
+        api.get_executions.side_effect = lambda **kw: {
+            "items": [
+                {
+                    "id": 501,
+                    "status": "succeeded",
+                    "action": "open_taker",
+                    "position_id": "42",
+                    "idempotency_key": captured_key.get("ikey", ""),
+                    "tx_hash": "0x504ok",
+                }
+            ]
+            if "ikey" in captured_key
+            else [],
+            "total": 1 if "ikey" in captured_key else 0,
+            "has_more": False,
+        }
 
         args = self._make_args(live=True)
         store = ml.TradeStore(self.state_path)
@@ -436,8 +458,10 @@ class MagnetoLiveTests(unittest.TestCase):
             "perp_address": ml.DEFAULT_ADDRESS,
             "is_long": True,
             "is_closed": True,
+            "close_timestamp": t // 1000,
             "margin": "10",
             "effective_margin": "10.25",
+            "realized_pnl": "0.25",
             "spot_price": "102.5",
         }
         api.get_positions.side_effect = [
@@ -450,6 +474,7 @@ class MagnetoLiveTests(unittest.TestCase):
             "status": "succeeded",
             "action": "close",
             "tx_hash": "0xclose77",
+            "realized_pnl": "0.25",
         }
 
         # Note: NO NOAA data / NO polls in recorder DB — exit must STILL execute!
@@ -494,7 +519,7 @@ class MagnetoLiveTests(unittest.TestCase):
             "total": 1,
             "has_more": False,
         }
-        api.close_position.side_effect = ml.ApiError(502, "execution_failed", "executor down")
+        api.close_position.side_effect = ml.ApiError(422, "price_impact_too_high", "reverted")
 
         args = self._make_args(live=True)
         store2 = ml.TradeStore(self.state_path)
@@ -647,6 +672,206 @@ class MagnetoLiveTests(unittest.TestCase):
         self.assertEqual(default_args.strategy, "cycle")
         self.assertEqual((default_args.short_start_bjt, default_args.short_end_bjt), (23, 10))
         self.assertEqual((default_args.long_start_bjt, default_args.long_end_bjt), (11, 22))
+
+    # P0-1: Empty open & closed lists keep position in verifying state; page 2 history settles once
+    def test_p0_1_verifying_on_empty_lists_and_page2_settlement(self) -> None:
+        t = ml.now_ms()
+        store = ml.TradeStore(self.state_path)
+        store.create_position(
+            mode="live", position_id="301", open_idempotency_key="k301", signal_id=None,
+            event_id="cycle-2026-12-20-SHORT", strategy="cycle", is_long=False,
+            margin=10.0, leverage=1.0, perp_delta=-0.1, entry_price=100.0,
+            open_tx_hash="0x1", opened_ms=t - 60_000, deadline_ms=t + 3600_000, est_fee_usdc=0.1,
+        )
+        api = self._mock_api()
+        # Twice: both open and closed return empty -> must stay verifying, no new open!
+        api.get_positions.side_effect = [
+            {"items": [], "total": 0, "has_more": False},
+            {"items": [], "total": 0, "has_more": False},
+            {"items": [], "total": 0, "has_more": False},
+            {"items": [], "total": 0, "has_more": False},
+            # 3rd call: open restores position 301
+            {"items": [{"id": 301, "perp_address": ml.DEFAULT_ADDRESS, "is_long": False, "is_closed": False}], "total": 1, "has_more": False},
+        ]
+        args = self._make_args(live=True, strategy="cycle")
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store, self.logger)
+
+        self.assertFalse(trader.reconcile_live())
+        self.assertEqual(store.get_open_position("live")["status"], "verifying")
+        self.assertFalse(trader.reconcile_live())
+        self.assertEqual(store.get_open_position("live")["status"], "verifying")
+        self.assertFalse(trader.reconcile_live())
+        self.assertEqual(store.get_open_position("live")["status"], "open")
+        api.open_position.assert_not_called()
+
+        # Now target appears on CLOSED HISTORY PAGE 2 (has_more=True on page 1) -> settles ONLY ONCE!
+        closed_p2 = {
+            "id": 301, "perp_address": ml.DEFAULT_ADDRESS, "is_closed": True,
+            "close_timestamp": t // 1000, "realized_pnl": "-1.25", "spot_price": "101.0",
+        }
+        def _paged_positions(**kw):
+            if kw.get("is_open") is True:
+                return {"items": [], "total": 0, "has_more": False}
+            if kw.get("offset", 0) == 0:
+                return {"items": [{"id": 999, "perp_address": ml.DEFAULT_ADDRESS, "is_closed": True}], "total": 2, "has_more": True}
+            return {"items": [closed_p2], "total": 2, "has_more": False}
+
+        api.get_positions.side_effect = _paged_positions
+        self.assertTrue(trader.reconcile_live())
+        self.assertIsNone(store.get_open_position("live"))
+        self.assertAlmostEqual(store.all_time_stats("live")["realized_pnl_usdc"], -1.25)
+        # Re-running reconcile does not double-count settlement
+        self.assertTrue(trader.reconcile_live())
+        self.assertAlmostEqual(store.all_time_stats("live")["realized_pnl_usdc"], -1.25)
+        store.close()
+
+    # P0-2: Overnight cycle recovery preserves original 10:00 BJT deadline and slot dedup
+    def test_p0_2_overnight_cycle_recovery_preserves_deadline_and_slot(self) -> None:
+        t_open = int(datetime(2026, 12, 20, 23, 10, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        t_restart = int(datetime(2026, 12, 21, 1, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        expected_deadline = int(datetime(2026, 12, 21, 10, 0, 0, tzinfo=ml.BJT).timestamp() * 1000)
+
+        api = self._mock_api(spot=112.0, idx=112.0, rate=0.0)
+        captured: dict[str, str] = {}
+        def _timeout_open(*args, **kwargs):
+            captured["ikey"] = args[5]
+            raise ml.ApiError(504, "execution_outcome_unknown", "timeout")
+        api.open_position.side_effect = _timeout_open
+        api.get_executions.return_value = {"items": [], "total": 0, "has_more": False}
+
+        args = self._make_args(live=True, strategy="cycle", auto=True, max_trades=5)
+        store = ml.TradeStore(self.state_path)
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        with patch.object(ml, "now_ms", return_value=t_open):
+            trader = ml.MagnetoTrader(args, api, reader, store, self.logger)
+            trader.step()
+        self.assertIn("ikey", captured)
+        store.close()
+
+        # Restart at 01:05 BJT next day; execution succeeded on chain with position 404
+        store2 = ml.TradeStore(self.state_path)
+        api2 = self._mock_api(spot=105.0, idx=105.0, rate=0.0)
+        api2.get_executions.return_value = {
+            "items": [{
+                "id": 701, "status": "succeeded", "action": "open_taker",
+                "position_id": "404", "idempotency_key": captured["ikey"], "tx_hash": "0xrec",
+            }],
+            "total": 1, "has_more": False,
+        }
+        api2.get_positions.return_value = {
+            "items": [{
+                "id": 404, "perp_address": ml.DEFAULT_ADDRESS, "is_long": False,
+                "is_closed": False, "margin": "10", "open_timestamp": t_open // 1000,
+            }],
+            "total": 1, "has_more": False,
+        }
+        with patch.object(ml, "now_ms", return_value=t_restart):
+            trader2 = ml.MagnetoTrader(args, api2, reader, store2, self.logger)
+            trader2.reconcile_live()
+        pos = store2.get_open_position("live")
+        self.assertIsNotNone(pos)
+        self.assertEqual(pos["position_id"], "404")
+        self.assertEqual(pos["deadline_ms"], expected_deadline)
+        self.assertEqual(pos["event_id"], "cycle-2026-12-20-SHORT")
+        self.assertTrue(store2.is_slot_consumed(trader2._account_key(), "live", ml.DEFAULT_ADDRESS, "cycle-2026-12-20-SHORT"))
+        self.assertGreaterEqual(trader2.session_trades, 1)
+        store2.close()
+
+    # P0-3: Opened before UTC midnight, closed after UTC midnight -> separate UTC-day attribution + loss block
+    def test_p0_3_cross_utc_day_opened_vs_realized_loss(self) -> None:
+        day1_start = int(datetime(2026, 12, 20, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        day2_start = int(datetime(2026, 12, 21, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        t_open = day2_start - 3600_000   # 23:00 UTC Dec 20
+        t_close = day2_start + 3600_000  # 01:00 UTC Dec 21
+
+        store = ml.TradeStore(self.state_path)
+        row_id = store.create_position(
+            mode="live", position_id="505", open_idempotency_key="k505", signal_id=None,
+            event_id="slot1", strategy="cycle", is_long=False, margin=20.0, leverage=2.0,
+            perp_delta=-0.4, entry_price=100.0, open_tx_hash="0x1",
+            opened_ms=t_open, deadline_ms=t_close, est_fee_usdc=0.2,
+        )
+        store.mark_position_closed(
+            row_id, close_reason="timeout", exit_price=117.5, close_tx_hash="0x2",
+            realized_pnl_usdc=-7.0, settled_ms=t_close, settlement_confirmed=True,
+            settlement_key="pos:505:close",
+        )
+        d1 = store.daily_stats("live", day_start_ms=day1_start)
+        d2 = store.daily_stats("live", day_start_ms=day2_start)
+        self.assertAlmostEqual(d1["opened_notional_usdc"], 40.0)
+        self.assertAlmostEqual(d1["realized_pnl_usdc"], 0.0)
+        self.assertAlmostEqual(d2["opened_notional_usdc"], 0.0)
+        self.assertAlmostEqual(d2["realized_pnl_usdc"], -7.0)
+        store.close()
+
+    # P1-1 & P1-2: 500/502/503/504/truncated JSON all stay unknown; manual position NOT auto-claimed
+    def test_p1_1_uncertain_errors_and_p1_2_no_manual_claim(self) -> None:
+        for code in (0, 500, 502, 503, 504):
+            self.assertTrue(ml.is_uncertain_order_error(ml.ApiError(code, "err", "msg")))
+        self.assertTrue(ml.is_uncertain_order_error(ml.ApiError(0, "invalid_response_json", "truncated")))
+        self.assertFalse(ml.is_uncertain_order_error(ml.ApiError(422, "margin_too_low", "rejected")))
+
+        # P1-2: Unrelated manual position in same direction is NOT claimed!
+        store = ml.TradeStore(self.state_path)
+        store.create_intent(
+            idempotency_key="k-uncertain", action="open_taker", mode="live", signal_id=None,
+            position_id=None, perp_address=ml.DEFAULT_ADDRESS,
+            request_payload={"is_long": True, "margin": 10.0, "leverage": 1.0},
+            strategy="cycle", slot_id="cycle-2026-12-20-LONG", deadline_ms=ml.now_ms() + 3600_000,
+        )
+        store.update_intent("k-uncertain", status="unknown")
+        api = self._mock_api()
+        api.get_executions.return_value = {"items": [], "total": 0, "has_more": False}
+        api.get_positions.return_value = {
+            "items": [{"id": 888, "perp_address": ml.DEFAULT_ADDRESS, "is_long": True, "is_closed": False, "margin": "10"}],
+            "total": 1, "has_more": False,
+        }
+        args = self._make_args(live=True, strategy="cycle")
+        reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+        trader = ml.MagnetoTrader(args, api, reader, store, self.logger)
+        self.assertFalse(trader.reconcile_live())
+        self.assertIsNone(store.get_open_position("live"))
+        self.assertIn("unknown_open_positions:888", trader.halted_reason or "")
+        api.close_position.assert_not_called()
+        store.close()
+
+    # P1-4, P2-1 & Strategy regression: missing quote fields blocked; max-entry-delay-min; cycle ignores funding
+    def test_p1_4_p2_1_and_cycle_ignores_funding(self) -> None:
+        # P1-4: missing simulation field must reject!
+        qa = ml.analyze_quote(
+            {"would_revert": None, "fee_rate": 0.0051, "fill_price": 67.0},
+            is_long=True, margin=10, leverage=1, slippage_pct=1, spot_price=67.0,
+            max_cost_bp=150, max_loss_usdc=2,
+        )
+        self.assertFalse(qa.ok)
+        self.assertEqual(qa.reason, "simulation_missing")
+
+        # P2-1: max_entry_delay_min=30 allows 23:10 BJT, blocks 01:05 BJT and 09:20 BJT
+        t_2310 = int(datetime(2026, 12, 20, 23, 10, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        t_0105 = int(datetime(2026, 12, 21, 1, 5, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        t_0920 = int(datetime(2026, 12, 21, 9, 20, 0, tzinfo=ml.BJT).timestamp() * 1000)
+        self.assertIsNotNone(ml.evaluate_cycle_window(t_2310, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22, max_entry_delay_min=30))
+        self.assertIsNone(ml.evaluate_cycle_window(t_0105, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22, max_entry_delay_min=30))
+        self.assertIsNone(ml.evaluate_cycle_window(t_0920, short_start_bjt=23, short_end_bjt=10, long_start_bjt=11, long_end_bjt=22, max_entry_delay_min=30))
+
+        # Cycle ignores funding_rate (+, -, 0, None) and keeps sim/live isolated
+        for fr in ("0.05", "-0.05", "0", None):
+            sub_state = self.dir / f"state_{fr}.sqlite"
+            st = ml.TradeStore(sub_state)
+            api = self._mock_api(spot=110.0, idx=110.0, rate=0.0)
+            api.get_market.return_value["live"]["funding_rate_per_day"] = fr
+            api.open_position.return_value = {"id": 1, "status": "succeeded", "position_id": "901", "tx_hash": "0x1"}
+            args = self._make_args(live=True, strategy="cycle", auto=True)
+            reader = ml.RecorderReader(self.rec_path, ml.DEFAULT_ADDRESS)
+            with patch.object(ml, "now_ms", return_value=t_2310):
+                tr = ml.MagnetoTrader(args, api, reader, st, self.logger)
+                tr.step()
+            pos = st.get_open_position("live")
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["is_long"], 0)  # Always SHORT at 23:10 BJT regardless of funding!
+            self.assertIsNone(st.get_open_position("sim"))  # Sim state untouched
+            st.close()
 
 
 if __name__ == "__main__":

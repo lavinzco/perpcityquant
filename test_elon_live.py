@@ -153,6 +153,7 @@ class ElonLiveTests(unittest.TestCase):
             },
         }
         api.get_positions.return_value = {"items": [], "total": 0, "has_more": False}
+        api.get_all_positions.side_effect = lambda **kw: el.BotApiClient.get_all_positions(api, **kw)
         api.get_executions.return_value = {"items": [], "total": 0, "has_more": False}
         api.quote_open.return_value = {
             "simulation": "ok",
@@ -287,7 +288,13 @@ class ElonLiveTests(unittest.TestCase):
         insert_post(self.rec_conn, "post-504", t - 40_000, t - 20_000, t)
 
         api = self._mock_api(spot=290.0, idx=300.0, rate=-0.02)
-        api.open_position.side_effect = el.ApiError(504, "execution_outcome_unknown", "timeout")
+        captured: dict[str, str] = {}
+
+        def _timeout_open(*args, **kwargs):
+            captured["ikey"] = args[5]
+            raise el.ApiError(504, "execution_outcome_unknown", "timeout")
+
+        api.open_position.side_effect = _timeout_open
         opened = {
             "id": 55,
             "open_timestamp": t // 1000,
@@ -303,6 +310,22 @@ class ElonLiveTests(unittest.TestCase):
             {"items": [opened], "total": 1, "has_more": False},
             {"items": [opened], "total": 1, "has_more": False},
         ]
+        api.get_executions.side_effect = lambda **kw: {
+            "items": [
+                {
+                    "id": 601,
+                    "status": "succeeded",
+                    "action": "open_taker",
+                    "position_id": "55",
+                    "idempotency_key": captured.get("ikey", ""),
+                    "tx_hash": "0x504elon",
+                }
+            ]
+            if "ikey" in captured
+            else [],
+            "total": 1 if "ikey" in captured else 0,
+            "has_more": False,
+        }
 
         args = self._make_args(live=True, auto=True)
         store = el.TradeStore(self.state_path)
@@ -317,10 +340,10 @@ class ElonLiveTests(unittest.TestCase):
         self.assertIsNotNone(pos)
         self.assertEqual(pos["position_id"], "55")
 
-        # Now force deadline expired and simulate close failure -> must halt new opens.
+        # Now force deadline expired and simulate explicit 422 close failure -> must halt new opens.
         with store.conn:
             store.conn.execute("UPDATE positions SET deadline_ms=? WHERE id=?", (t - 1000, pos["id"]))
-        api.close_position.side_effect = el.ApiError(502, "execution_failed", "executor down")
+        api.close_position.side_effect = el.ApiError(422, "price_impact_too_high", "reverted")
         trader.step()
         self.assertIsNotNone(trader.halted_reason)
         self.assertIn("close_failed:55", trader.halted_reason)
@@ -385,6 +408,45 @@ class ElonLiveTests(unittest.TestCase):
         args.continuous = True
         self.assertTrue(trader.step())
         store.close()
+
+    # P1-5: Recorder DB deleted/corrupted -> open live position still exits on hard timeout!
+    def test_p1_5_recorder_db_outage_still_manages_exit(self) -> None:
+        t = el.now_ms()
+        store = el.TradeStore(self.state_path)
+        store.create_position(
+            mode="live", trigger="post", position_id="777", open_idempotency_key="ke777",
+            signal_id=1, margin=10.0, leverage=2.0, perp_delta=0.06, entry_price=300.0,
+            open_tx_hash="0xopen", opened_ms=t - 200_000, min_exit_ms=t - 140_000,
+            deadline_ms=t - 10_000, est_fee_usdc=0.2,
+        )
+        # Delete the recorder DB to simulate outage!
+        self.rec_conn.close()
+        self.rec_path.unlink()
+
+        api = self._mock_api()
+        open_item = {"id": 777, "perp_address": el.DEFAULT_ADDRESS, "is_long": True, "is_closed": False, "margin": "10"}
+        closed_item = {
+            "id": 777, "perp_address": el.DEFAULT_ADDRESS, "is_long": True, "is_closed": True,
+            "close_timestamp": t // 1000, "realized_pnl": "0.15", "spot_price": "302.0",
+        }
+        api.get_positions.side_effect = [
+            {"items": [open_item], "total": 1, "has_more": False},
+            {"items": [], "total": 0, "has_more": False},
+            {"items": [closed_item], "total": 1, "has_more": False},
+        ]
+        api.close_position.return_value = {"id": 888, "status": "succeeded", "tx_hash": "0xcls777", "realized_pnl": "0.15"}
+
+        args = self._make_args(live=True, auto=True)
+        reader = el.RecorderReader(self.rec_path, el.DEFAULT_ADDRESS)
+        trader = el.ElonTrader(args, api, reader, store, self.logger)
+        trader.step()
+
+        api.close_position.assert_called_once()
+        self.assertIsNone(store.get_open_position("live"))
+        self.assertAlmostEqual(store.stats("live")["realized_pnl_usdc"], 0.15)
+        store.close()
+        # Re-open dummy conn so tearDown succeeds cleanly
+        self.rec_conn = make_recorder_db(self.rec_path)
 
 
 if __name__ == "__main__":

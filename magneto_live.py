@@ -69,24 +69,29 @@ def evaluate_cycle_window(
     long_end_bjt: int,
     cycle_sides: str = "both",
     min_remaining_min: int = 30,
+    max_entry_delay_min: int = 0,
 ) -> CycleWindow | None:
     """Return active geomagnetic diurnal-cycle trading window (Beijing Time, UTC+8) or None.
 
     Supports both same-day windows (start < end, e.g. 11 -> 22) and overnight wrap-around
     windows (start > end, e.g. 23 -> 10 next day) with a stable slot_id anchored to start day.
+    When max_entry_delay_min > 0, new entries are only allowed within that many minutes of the
+    window start (anchored to wall-clock start, never reset by restarts).
     """
     dt = datetime.fromtimestamp(ts_ms / 1000, BJT)
     day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
 
     def _active_interval(start_h: int, end_h: int) -> tuple[str, int] | None:
-        # Check window anchored on today and yesterday (handles overnight wrap-around cleanly).
         for day_offset in (0, -1):
             anchor = day_start + timedelta(days=day_offset)
             s = anchor + timedelta(hours=start_h)
             e = anchor + timedelta(hours=end_h if end_h > start_h else end_h + 24)
             s_ms = int(s.timestamp() * 1000)
             e_ms = int(e.timestamp() * 1000)
-            if s_ms <= ts_ms < e_ms - min_remaining_min * 60_000:
+            latest_entry_ms = e_ms - min_remaining_min * 60_000
+            if max_entry_delay_min > 0:
+                latest_entry_ms = min(latest_entry_ms, s_ms + max_entry_delay_min * 60_000)
+            if s_ms <= ts_ms < latest_entry_ms:
                 return anchor.strftime("%Y-%m-%d"), e_ms
         return None
 
@@ -173,6 +178,15 @@ class ApiError(RuntimeError):
         self.body = body
 
 
+def is_uncertain_order_error(exc: ApiError) -> bool:
+    """Return True when an order API failure may have executed on-chain and must be reconciled."""
+    if exc.status in (0, 500, 502, 503, 504):
+        return True
+    if exc.code in ("network_error", "invalid_response_json", "execution_outcome_unknown", "execution_in_progress"):
+        return True
+    return False
+
+
 class BotApiClient:
     def __init__(
         self,
@@ -224,7 +238,12 @@ class BotApiClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = resp.read().decode("utf-8")
-                    return json.loads(raw) if raw else {}
+                    if not raw:
+                        return {}
+                    try:
+                        return json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        raise ApiError(0, "invalid_response_json", f"Truncated or invalid JSON response: {exc}") from None
             except HTTPError as exc:
                 raw_err = ""
                 try:
@@ -268,13 +287,39 @@ class BotApiClient:
         perp_address: str | None = None,
         is_open: bool | None = True,
         limit: int = 100,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"limit": limit, "offset": 0}
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
         if perp_address is not None:
             params["perp_address"] = perp_address
         if is_open is not None:
             params["is_open"] = "true" if is_open else "false"
         return self._request("GET", "/me/positions", params=params, retry_429=True)
+
+    def get_all_positions(
+        self,
+        *,
+        perp_address: str | None = None,
+        is_open: bool | None = True,
+        limit: int = 100,
+        max_pages: int = 20,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Paginate /me/positions completely. Returns (items, is_complete)."""
+        all_items: list[dict[str, Any]] = []
+        offset = 0
+        for _ in range(max_pages):
+            if offset == 0:
+                resp = self.get_positions(perp_address=perp_address, is_open=is_open, limit=limit)
+            else:
+                resp = self.get_positions(perp_address=perp_address, is_open=is_open, limit=limit, offset=offset)
+            items = resp.get("items") or []
+            all_items.extend(items)
+            if not resp.get("has_more"):
+                return all_items, True
+            if not items:
+                return all_items, False
+            offset += len(items)
+        return all_items, False
 
     def get_executions(self, limit: int = 20, offset: int = 0) -> dict[str, Any]:
         return self._request(
@@ -732,9 +777,9 @@ def analyze_quote(
     elif exceeds_liquidity:
         ok = False
         reason = "exceeds_liquidity"
-    elif simulation is not None and simulation != "ok":
+    elif simulation != "ok":
         ok = False
-        reason = f"simulation_{simulation}"
+        reason = f"simulation_{simulation or 'missing'}"
     elif min_margin is not None and margin < min_margin:
         ok = False
         reason = f"below_min_margin:{margin}<{min_margin}"
@@ -744,10 +789,10 @@ def analyze_quote(
     elif max_notional is not None and notional > max_notional:
         ok = False
         reason = f"above_max_notional:{notional}>{max_notional}"
-    elif fill_price is None or fill_price <= 0:
+    elif fill_price is None or fill_price <= 0 or not math.isfinite(fill_price):
         ok = False
         reason = "missing_fill_price"
-    elif est_round_trip_bp is None:
+    elif entry_fee_bp is None or entry_impact_bp is None or est_round_trip_bp is None or not math.isfinite(est_round_trip_bp):
         ok = False
         reason = "unreliable_cost_bound"
     elif est_round_trip_bp > max_cost_bp:
@@ -856,6 +901,10 @@ class TradeStore:
                 tx_hash TEXT,
                 response_json TEXT,
                 error TEXT,
+                strategy TEXT,
+                slot_id TEXT,
+                deadline_ms INTEGER,
+                trading_address TEXT,
                 created_ms INTEGER NOT NULL,
                 updated_ms INTEGER NOT NULL
             );
@@ -867,6 +916,8 @@ class TradeStore:
                 close_idempotency_key TEXT,
                 signal_id INTEGER,
                 event_id TEXT,
+                strategy TEXT,
+                trading_address TEXT,
                 is_long INTEGER NOT NULL,
                 margin REAL NOT NULL,
                 leverage REAL NOT NULL,
@@ -881,13 +932,64 @@ class TradeStore:
                 closed_ms INTEGER,
                 close_reason TEXT,
                 status TEXT NOT NULL,
+                settlement_status TEXT DEFAULT 'open',
                 est_fee_usdc REAL,
+                est_pnl_usdc REAL,
                 realized_pnl_usdc REAL,
                 open_raw_json TEXT,
                 close_raw_json TEXT
             );
+            CREATE TABLE IF NOT EXISTS consumed_slots(
+                trading_address TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                perp_address TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                PRIMARY KEY(trading_address, mode, perp_address, slot_id)
+            );
+            CREATE TABLE IF NOT EXISTS settlements(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                settlement_key TEXT UNIQUE NOT NULL,
+                mode TEXT NOT NULL,
+                position_id TEXT,
+                execution_id INTEGER,
+                action TEXT NOT NULL,
+                settled_ms INTEGER NOT NULL,
+                realized_pnl_usdc REAL,
+                est_pnl_usdc REAL,
+                fee_usdc REAL,
+                funding_usdc REAL,
+                margin_delta_usdc REAL,
+                is_confirmed INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                raw_json TEXT
+            );
             """
         )
+        self._migrate_columns()
+
+    def _migrate_columns(self) -> None:
+        migrations = {
+            "intents": [
+                ("strategy", "TEXT"),
+                ("slot_id", "TEXT"),
+                ("deadline_ms", "INTEGER"),
+                ("trading_address", "TEXT"),
+            ],
+            "positions": [
+                ("strategy", "TEXT"),
+                ("trading_address", "TEXT"),
+                ("settlement_status", "TEXT DEFAULT 'open'"),
+                ("est_pnl_usdc", "REAL"),
+            ],
+        }
+        with self.conn:
+            for table, cols in migrations.items():
+                existing = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                for col, col_type in cols:
+                    if col not in existing:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
 
     def close(self) -> None:
         self.conn.close()
@@ -967,6 +1069,21 @@ class TradeStore:
             )
             return int(cur.lastrowid)
 
+    def is_slot_consumed(self, trading_address: str, mode: str, perp_address: str, slot_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM consumed_slots WHERE trading_address=? AND mode=? AND perp_address=? AND slot_id=?",
+            (trading_address.lower(), mode, perp_address.lower(), slot_id),
+        ).fetchone()
+        return row is not None
+
+    def consume_slot(self, trading_address: str, mode: str, perp_address: str, slot_id: str, status: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO consumed_slots(trading_address,mode,perp_address,slot_id,status,created_ms) "
+                "VALUES(?,?,?,?,?,?)",
+                (trading_address.lower(), mode, perp_address.lower(), slot_id, status, now_ms()),
+            )
+
     def create_intent(
         self,
         *,
@@ -977,21 +1094,30 @@ class TradeStore:
         position_id: str | None,
         perp_address: str,
         request_payload: dict[str, Any],
+        strategy: str | None = None,
+        slot_id: str | None = None,
+        deadline_ms: int | None = None,
+        trading_address: str | None = None,
     ) -> None:
         t = now_ms()
         with self.conn:
             self.conn.execute(
                 "INSERT INTO intents(idempotency_key,action,mode,signal_id,position_id,perp_address,"
-                "request_json,status,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "request_json,status,strategy,slot_id,deadline_ms,trading_address,created_ms,updated_ms) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     idempotency_key,
                     action,
                     mode,
                     signal_id,
                     position_id,
-                    perp_address,
+                    perp_address.lower(),
                     json.dumps(request_payload, separators=(",", ":")),
                     "created",
+                    strategy,
+                    slot_id,
+                    deadline_ms,
+                    trading_address.lower() if trading_address else None,
                     t,
                     t,
                 ),
@@ -1039,9 +1165,21 @@ class TradeStore:
 
     def get_open_position(self, mode: str) -> sqlite3.Row | None:
         return self.conn.execute(
-            "SELECT * FROM positions WHERE mode=? AND status IN ('open','closing') ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM positions WHERE mode=? AND status IN ('open','closing','verifying') ORDER BY id DESC LIMIT 1",
             (mode,),
         ).fetchone()
+
+    def get_pending_settlement_positions(self, mode: str) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT * FROM positions WHERE mode=? AND status='pending_settlement' ORDER BY id ASC",
+                (mode,),
+            ).fetchall()
+        )
+
+    def mark_position_status(self, row_id: int, status: str) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE positions SET status=? WHERE id=?", (status, row_id))
 
     def create_position(
         self,
@@ -1061,19 +1199,23 @@ class TradeStore:
         deadline_ms: int,
         est_fee_usdc: float | None,
         open_raw: Any = None,
+        strategy: str | None = None,
+        trading_address: str | None = None,
     ) -> int:
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO positions(mode,position_id,open_idempotency_key,signal_id,event_id,"
-                "is_long,margin,leverage,notional,perp_delta,entry_price,open_tx_hash,opened_ms,"
-                "deadline_ms,status,est_fee_usdc,open_raw_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "strategy,trading_address,is_long,margin,leverage,notional,perp_delta,entry_price,"
+                "open_tx_hash,opened_ms,deadline_ms,status,settlement_status,est_fee_usdc,open_raw_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     mode,
                     position_id,
                     open_idempotency_key,
                     signal_id,
                     event_id,
+                    strategy,
+                    trading_address.lower() if trading_address else None,
                     int(is_long),
                     margin,
                     leverage,
@@ -1084,11 +1226,133 @@ class TradeStore:
                     opened_ms,
                     deadline_ms,
                     "open",
+                    "open",
                     est_fee_usdc,
                     json.dumps(open_raw, ensure_ascii=False, separators=(",", ":")) if open_raw is not None else None,
                 ),
             )
             return int(cur.lastrowid)
+
+    def recover_position_atomic(
+        self,
+        *,
+        intent: sqlite3.Row,
+        position_id: str,
+        is_long: bool,
+        margin: float,
+        leverage: float,
+        perp_delta: float | None,
+        entry_price: float | None,
+        tx_hash: str | None,
+        opened_ms: int,
+        deadline_ms: int,
+        open_raw: Any,
+        trading_address: str,
+        perp_address: str,
+        execution_id: int | None = None,
+        user_op_hash: str | None = None,
+    ) -> int:
+        """Atomically persist recovered position, intent status, and consumed slot."""
+        slot_id = intent["slot_id"]
+        strategy = intent["strategy"]
+        t = now_ms()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE intents SET status='succeeded', execution_id=COALESCE(?, execution_id), "
+                "user_op_hash=COALESCE(?, user_op_hash), tx_hash=COALESCE(?, tx_hash), "
+                "position_id=?, updated_ms=? WHERE idempotency_key=?",
+                (execution_id, user_op_hash, tx_hash, position_id, t, intent["idempotency_key"]),
+            )
+            existing = self.conn.execute(
+                "SELECT id FROM positions WHERE open_idempotency_key=?",
+                (intent["idempotency_key"],),
+            ).fetchone()
+            if existing:
+                row_id = int(existing["id"])
+            else:
+                cur = self.conn.execute(
+                    "INSERT INTO positions(mode,position_id,open_idempotency_key,signal_id,event_id,"
+                    "strategy,trading_address,is_long,margin,leverage,notional,perp_delta,entry_price,"
+                    "open_tx_hash,opened_ms,deadline_ms,status,settlement_status,est_fee_usdc,open_raw_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        intent["mode"],
+                        position_id,
+                        intent["idempotency_key"],
+                        intent["signal_id"],
+                        slot_id,
+                        strategy,
+                        trading_address.lower(),
+                        int(is_long),
+                        margin,
+                        leverage,
+                        margin * leverage,
+                        perp_delta,
+                        entry_price,
+                        tx_hash,
+                        opened_ms,
+                        deadline_ms,
+                        "open",
+                        "open",
+                        None,
+                        json.dumps(open_raw, ensure_ascii=False, separators=(",", ":")) if open_raw is not None else None,
+                    ),
+                )
+                row_id = int(cur.lastrowid)
+            if slot_id:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO consumed_slots(trading_address,mode,perp_address,slot_id,status,created_ms) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (trading_address.lower(), intent["mode"], perp_address.lower(), slot_id, "recovered", t),
+                )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO processed_events VALUES(?,?,?,?,?,?)",
+                    (slot_id, opened_ms, opened_ms, "accepted", "recovered", t),
+                )
+            return row_id
+
+    def record_settlement(
+        self,
+        *,
+        settlement_key: str,
+        mode: str,
+        position_id: str | None,
+        execution_id: int | None,
+        action: str,
+        settled_ms: int,
+        realized_pnl_usdc: float | None,
+        est_pnl_usdc: float | None = None,
+        fee_usdc: float | None = None,
+        funding_usdc: float | None = None,
+        margin_delta_usdc: float | None = None,
+        is_confirmed: bool = True,
+        source: str = "exchange",
+        raw: Any = None,
+    ) -> bool:
+        with self.conn:
+            before = self.conn.total_changes
+            self.conn.execute(
+                "INSERT OR IGNORE INTO settlements(settlement_key,mode,position_id,execution_id,action,"
+                "settled_ms,realized_pnl_usdc,est_pnl_usdc,fee_usdc,funding_usdc,margin_delta_usdc,"
+                "is_confirmed,source,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    settlement_key,
+                    mode,
+                    position_id,
+                    execution_id,
+                    action,
+                    settled_ms,
+                    realized_pnl_usdc,
+                    est_pnl_usdc,
+                    fee_usdc,
+                    funding_usdc,
+                    margin_delta_usdc,
+                    int(is_confirmed),
+                    source,
+                    json.dumps(raw, ensure_ascii=False, separators=(",", ":")) if raw is not None else None,
+                ),
+            )
+            return (self.conn.total_changes - before) > 0
 
     def mark_position_closing(self, row_id: int, close_idempotency_key: str) -> None:
         with self.conn:
@@ -1106,57 +1370,145 @@ class TradeStore:
         close_tx_hash: str | None,
         realized_pnl_usdc: float | None,
         close_raw: Any = None,
+        settled_ms: int | None = None,
+        est_pnl_usdc: float | None = None,
+        settlement_confirmed: bool = True,
+        settlement_key: str | None = None,
+        execution_id: int | None = None,
+        fee_usdc: float | None = None,
+        funding_usdc: float | None = None,
     ) -> None:
+        t = now_ms() if settled_ms is None else settled_ms
+        pos = self.conn.execute("SELECT mode, position_id FROM positions WHERE id=?", (row_id,)).fetchone()
+        new_status = "closed" if settlement_confirmed else "pending_settlement"
+        sett_status = "settled" if settlement_confirmed else "pending"
         with self.conn:
             self.conn.execute(
-                "UPDATE positions SET status='closed', close_reason=?, exit_price=?, "
+                "UPDATE positions SET status=?, settlement_status=?, close_reason=?, exit_price=?, "
                 "close_tx_hash=COALESCE(?, close_tx_hash), closed_ms=?, realized_pnl_usdc=?, "
-                "close_raw_json=COALESCE(?, close_raw_json) WHERE id=?",
+                "est_pnl_usdc=COALESCE(?, est_pnl_usdc), close_raw_json=COALESCE(?, close_raw_json) WHERE id=?",
                 (
+                    new_status,
+                    sett_status,
                     close_reason,
                     exit_price,
                     close_tx_hash,
-                    now_ms(),
+                    t,
                     realized_pnl_usdc,
+                    est_pnl_usdc,
                     json.dumps(close_raw, ensure_ascii=False, separators=(",", ":")) if close_raw is not None else None,
                     row_id,
                 ),
             )
+            if pos is not None:
+                skey = settlement_key or (f"exec:{execution_id}" if execution_id is not None else f"posrow:{row_id}:close")
+                if settlement_confirmed:
+                    # Replace any earlier pending settlement row for this position/key if settling now.
+                    self.conn.execute(
+                        "INSERT INTO settlements(settlement_key,mode,position_id,execution_id,action,"
+                        "settled_ms,realized_pnl_usdc,est_pnl_usdc,fee_usdc,funding_usdc,margin_delta_usdc,"
+                        "is_confirmed,source,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(settlement_key) DO UPDATE SET "
+                        "settled_ms=excluded.settled_ms, realized_pnl_usdc=excluded.realized_pnl_usdc, "
+                        "est_pnl_usdc=COALESCE(excluded.est_pnl_usdc, settlements.est_pnl_usdc), "
+                        "fee_usdc=COALESCE(excluded.fee_usdc, settlements.fee_usdc), "
+                        "funding_usdc=COALESCE(excluded.funding_usdc, settlements.funding_usdc), "
+                        "is_confirmed=1, raw_json=COALESCE(excluded.raw_json, settlements.raw_json)",
+                        (
+                            skey,
+                            pos["mode"],
+                            pos["position_id"],
+                            execution_id,
+                            "close",
+                            t,
+                            realized_pnl_usdc,
+                            est_pnl_usdc,
+                            fee_usdc,
+                            funding_usdc,
+                            None,
+                            1,
+                            "close",
+                            json.dumps(close_raw, ensure_ascii=False, separators=(",", ":")) if close_raw is not None else None,
+                        ),
+                    )
+                else:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO settlements(settlement_key,mode,position_id,execution_id,action,"
+                        "settled_ms,realized_pnl_usdc,est_pnl_usdc,fee_usdc,funding_usdc,margin_delta_usdc,"
+                        "is_confirmed,source,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            skey,
+                            pos["mode"],
+                            pos["position_id"],
+                            execution_id,
+                            "close",
+                            t,
+                            None,
+                            est_pnl_usdc,
+                            fee_usdc,
+                            funding_usdc,
+                            None,
+                            0,
+                            "pending_close",
+                            json.dumps(close_raw, ensure_ascii=False, separators=(",", ":")) if close_raw is not None else None,
+                        ),
+                    )
 
     def daily_stats(self, mode: str, day_start_ms: int | None = None) -> dict[str, Any]:
+        """Return UTC-day risk stats: opened exposure by opened_ms, realized PnL by settled_ms."""
         start = utc_day_start_ms() if day_start_ms is None else day_start_ms
-        rows = self.conn.execute(
-            "SELECT status, notional, realized_pnl_usdc, est_fee_usdc FROM positions WHERE mode=? AND opened_ms>=?",
-            (mode, start),
+        end = start + 86_400_000
+        opened_rows = self.conn.execute(
+            "SELECT status, notional, est_fee_usdc FROM positions WHERE mode=? AND opened_ms>=? AND opened_ms<?",
+            (mode, start, end),
         ).fetchall()
-        closed = [r for r in rows if r["status"] == "closed"]
-        pnls = [r["realized_pnl_usdc"] for r in closed if r["realized_pnl_usdc"] is not None]
+        settled_rows = self.conn.execute(
+            "SELECT realized_pnl_usdc, is_confirmed FROM settlements WHERE mode=? AND settled_ms>=? AND settled_ms<?",
+            (mode, start, end),
+        ).fetchall()
+        confirmed_pnls = [
+            r["realized_pnl_usdc"]
+            for r in settled_rows
+            if r["is_confirmed"] == 1 and r["realized_pnl_usdc"] is not None
+        ]
+        pending_pos = self.conn.execute(
+            "SELECT count(*) AS c FROM positions WHERE mode=? AND status='pending_settlement'",
+            (mode,),
+        ).fetchone()["c"]
+        unconfirmed_sett = self.conn.execute(
+            "SELECT count(*) AS c FROM settlements WHERE mode=? AND is_confirmed=0",
+            (mode,),
+        ).fetchone()["c"]
         return {
-            "trades_today": len(rows),
-            "closed_today": len(closed),
-            "wins": sum(1 for x in pnls if x > 0),
-            "losses": sum(1 for x in pnls if x < 0),
-            "opened_notional_usdc": round(sum(r["notional"] or 0.0 for r in rows), 2),
-            "realized_pnl_usdc": sum(pnls),
-            "est_fees_usdc": sum(r["est_fee_usdc"] or 0.0 for r in rows),
+            "trades_today": len(opened_rows),
+            "closed_today": len(confirmed_pnls),
+            "wins": sum(1 for x in confirmed_pnls if x > 0),
+            "losses": sum(1 for x in confirmed_pnls if x < 0),
+            "opened_notional_usdc": round(sum(r["notional"] or 0.0 for r in opened_rows), 2),
+            "realized_pnl_usdc": sum(confirmed_pnls),
+            "est_fees_usdc": sum(r["est_fee_usdc"] or 0.0 for r in opened_rows),
+            "unconfirmed_settlements": int(pending_pos) + int(unconfirmed_sett),
         }
 
     def all_time_stats(self, mode: str | None = None) -> dict[str, Any]:
         if mode:
             rows = self.conn.execute(
-                "SELECT mode, status, realized_pnl_usdc, est_fee_usdc FROM positions WHERE mode=?",
+                "SELECT mode, status, est_fee_usdc FROM positions WHERE mode=?",
+                (mode,),
+            ).fetchall()
+            sett = self.conn.execute(
+                "SELECT realized_pnl_usdc, is_confirmed FROM settlements WHERE mode=?",
                 (mode,),
             ).fetchall()
         else:
-            rows = self.conn.execute(
-                "SELECT mode, status, realized_pnl_usdc, est_fee_usdc FROM positions"
-            ).fetchall()
-        closed = [r for r in rows if r["status"] == "closed"]
-        pnls = [r["realized_pnl_usdc"] for r in closed if r["realized_pnl_usdc"] is not None]
+            rows = self.conn.execute("SELECT mode, status, est_fee_usdc FROM positions").fetchall()
+            sett = self.conn.execute("SELECT realized_pnl_usdc, is_confirmed FROM settlements").fetchall()
+        pnls = [r["realized_pnl_usdc"] for r in sett if r["is_confirmed"] == 1 and r["realized_pnl_usdc"] is not None]
         return {
             "total_positions": len(rows),
-            "open_positions": sum(1 for r in rows if r["status"] in ("open", "closing")),
-            "closed_positions": len(closed),
+            "open_positions": sum(1 for r in rows if r["status"] in ("open", "closing", "verifying")),
+            "pending_settlement": sum(1 for r in rows if r["status"] == "pending_settlement"),
+            "closed_positions": sum(1 for r in rows if r["status"] == "closed"),
             "wins": sum(1 for x in pnls if x > 0),
             "losses": sum(1 for x in pnls if x < 0),
             "realized_pnl_usdc": sum(pnls),
@@ -1202,6 +1554,7 @@ class MagnetoTrader:
         self.mode = "live" if args.live else "sim"
         self.confirm_fn = confirm_fn or self._default_confirm
         self.halted_reason: str | None = None
+        self.trading_address: str = (store.get_meta("trading_address") or "").lower()
         self.session_trades = 0
         self.startup_ms = now_ms()
         self.last_seen_ms = parse_int(store.get_meta("last_seen_ms")) or self.startup_ms
@@ -1248,6 +1601,9 @@ class MagnetoTrader:
         scopes = set(key_info.get("scopes") or [])
         can_trade = bool(me.get("can_trade"))
         trading_addr = me.get("trading_address")
+        if trading_addr:
+            self.trading_address = str(trading_addr).lower()
+            self.store.set_meta("trading_address", self.trading_address)
         approved = me.get("approved_markets")
 
         self.log.info(
@@ -1429,13 +1785,161 @@ class MagnetoTrader:
 
     # -- Reconciliation & Recovery (Live) ----------------------------------
 
+    def _account_key(self) -> str:
+        return self.trading_address or "default"
+
+    def _position_matches_account(self, pos_obj: dict[str, Any], pid: str | None = None) -> bool:
+        if pid is not None and str(pos_obj.get("id")) != str(pid):
+            return False
+        p_addr = (pos_obj.get("perp_address") or "").lower()
+        if p_addr and p_addr != self.address:
+            return False
+        holder = (pos_obj.get("holder") or "").lower()
+        if self.trading_address and holder and holder != self.trading_address:
+            return False
+        return True
+
+    @staticmethod
+    def _has_explicit_close_evidence(pos_obj: dict[str, Any] | None) -> bool:
+        if not isinstance(pos_obj, dict):
+            return False
+        return bool(
+            pos_obj.get("is_closed") is True
+            or pos_obj.get("was_liquidated") is True
+            or pos_obj.get("close_timestamp") is not None
+        )
+
+    @staticmethod
+    def _extract_settlement(
+        closed_pos: dict[str, Any] | None, ex: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Distinguish confirmed settlement PnL from estimated PnL without double-counting fees."""
+        confirmed_pnl: float | None = None
+        fee_usdc: float | None = None
+        funding_usdc: float | None = None
+        est_pnl: float | None = None
+        settled_ms: int | None = None
+
+        for src in (ex, closed_pos):
+            if not isinstance(src, dict):
+                continue
+            if confirmed_pnl is None:
+                confirmed_pnl = _pick_float(src, "realized_pnl", "settled_pnl", "net_pnl", "realized_pnl_usdc")
+                if confirmed_pnl is None and isinstance(src.get("settlement"), dict):
+                    confirmed_pnl = _pick_float(src["settlement"], "realized_pnl", "net_pnl", "settled_pnl")
+            if fee_usdc is None:
+                fee_usdc = _pick_float(src, "fee_usdc", "fee_usd", "total_fee", "fee")
+            if funding_usdc is None:
+                funding_usdc = _pick_float(src, "funding_pnl", "funding_usdc", "cumulative_funding", "funding")
+
+        if isinstance(closed_pos, dict):
+            eff = parse_float(closed_pos.get("effective_margin"))
+            m = parse_float(closed_pos.get("margin"))
+            if eff is not None and m is not None:
+                est_pnl = eff - m
+            elif parse_float(closed_pos.get("unrealized_pnl")) is not None:
+                est_pnl = parse_float(closed_pos.get("unrealized_pnl"))
+            ct = parse_int(closed_pos.get("close_timestamp"))
+            if ct is not None and ct > 0:
+                settled_ms = ct * 1000 if ct < 10**12 else ct
+
+        if settled_ms is None and isinstance(ex, dict) and isinstance(ex.get("updated_at"), str):
+            try:
+                dt = datetime.fromisoformat(ex["updated_at"].replace("Z", "+00:00"))
+                settled_ms = int(dt.timestamp() * 1000)
+            except ValueError:
+                settled_ms = None
+
+        return {
+            "confirmed": confirmed_pnl is not None,
+            "realized_pnl_usdc": confirmed_pnl,
+            "est_pnl_usdc": est_pnl,
+            "fee_usdc": fee_usdc,
+            "funding_usdc": funding_usdc,
+            "settled_ms": settled_ms or now_ms(),
+        }
+
+    def _recover_open_position(
+        self,
+        intent: sqlite3.Row,
+        ex: dict[str, Any] | None,
+        exch_pos: dict[str, Any] | None,
+    ) -> bool:
+        """Shared atomic recovery path preserving original strategy, slot_id, and deadline_ms."""
+        req = json.loads(intent["request_json"])
+        pid = None
+        if ex and ex.get("position_id") is not None:
+            pid = str(ex["position_id"])
+        elif exch_pos and exch_pos.get("id") is not None:
+            pid = str(exch_pos["id"])
+        elif intent["position_id"] is not None:
+            pid = str(intent["position_id"])
+        if not pid:
+            self.halted_reason = f"recover_missing_position_id:{intent['idempotency_key']}"
+            self.log.error("HALT: Cannot recover intent %s without verified position_id", intent["idempotency_key"])
+            return False
+
+        strategy = intent["strategy"]
+        deadline_ms = parse_int(intent["deadline_ms"])
+        if not strategy or deadline_ms is None:
+            self.halted_reason = f"legacy_intent_needs_manual_review:{intent['idempotency_key']}"
+            self.log.error(
+                "HALT: Legacy intent %s lacks strategy or deadline_ms; refusing to guess hold duration. Review manually.",
+                intent["idempotency_key"],
+            )
+            return False
+
+        opened = intent["created_ms"]
+        if exch_pos and exch_pos.get("open_timestamp"):
+            ts = parse_int(exch_pos.get("open_timestamp"))
+            if ts:
+                opened = ts * 1000 if ts < 10**12 else ts
+
+        acct = intent["trading_address"] or self._account_key()
+        self.store.recover_position_atomic(
+            intent=intent,
+            position_id=pid,
+            is_long=bool(exch_pos.get("is_long")) if exch_pos and exch_pos.get("is_long") is not None else bool(req["is_long"]),
+            margin=(parse_float(exch_pos.get("margin")) if exch_pos else None) or float(req["margin"]),
+            leverage=float(req["leverage"]),
+            perp_delta=parse_float(exch_pos.get("perp_delta")) if exch_pos else None,
+            entry_price=decode_x96_price(exch_pos.get("avg_entry_amm_price_x96")) if exch_pos else None,
+            tx_hash=(ex.get("tx_hash") if ex else None) or intent["tx_hash"],
+            opened_ms=opened,
+            deadline_ms=deadline_ms,
+            open_raw={"execution": ex, "position": exch_pos},
+            trading_address=acct,
+            perp_address=self.address,
+            execution_id=parse_int(ex.get("id")) if ex else parse_int(intent["execution_id"]),
+            user_op_hash=ex.get("user_op_hash") if ex else intent["user_op_hash"],
+        )
+        self.session_trades = max(self.session_trades, 1)
+        self.log.warning(
+            "Recovered open position id=%s strategy=%s slot=%s deadline=%s",
+            pid,
+            strategy,
+            intent["slot_id"],
+            utc_iso(deadline_ms),
+        )
+        return True
+
     def reconcile_live(self) -> bool:
-        """Reconcile local intents & positions against exchange. Returns True if safe to open new trades."""
+        """Reconcile local intents, positions, and pending settlements against exchange.
+
+        Returns True only when safe to open a new trade.
+        """
         if not self.api:
             self.halted_reason = "missing_api_client"
             return False
 
-        # 1. Reconcile any unresolved local intents.
+        # 0. Fetch full open positions page(s) first (fail closed on query error or incomplete pagination).
+        try:
+            exch_positions, open_complete = self.api.get_all_positions(perp_address=self.address, is_open=True)
+        except ApiError as exc:
+            self.log.warning("Reconcile failed to query open positions: %s (preserving local state)", exc)
+            return False
+
+        # 1. Reconcile any unresolved local intents using execution records only (strict linkage).
         unresolved = self.store.unresolved_intents("live")
         executions_cache: list[dict[str, Any]] | None = None
         for intent in unresolved:
@@ -1447,90 +1951,78 @@ class MagnetoTrader:
                 except ApiError as exc:
                     self.log.warning("Failed to fetch execution %s: %s", intent["execution_id"], exc)
             if ex is None:
-                if executions_cache is None:
-                    executions_cache = (self.api.get_executions(limit=50).get("items")) or []
-                ex = next((e for e in executions_cache if e.get("idempotency_key") == ikey), None)
+                try:
+                    if executions_cache is None:
+                        executions_cache = (self.api.get_executions(limit=50).get("items")) or []
+                    ex = next((e for e in executions_cache if e.get("idempotency_key") == ikey), None)
+                except ApiError as exc:
+                    self.log.warning("Failed to list executions for %s: %s", ikey, exc)
+                    return False
 
             if ex is not None:
                 st = ex.get("status", "unknown")
+                ex_pid = str(ex["position_id"]) if ex.get("position_id") is not None else None
                 self.store.update_intent(
                     ikey,
                     status=st,
                     execution_id=parse_int(ex.get("id")),
                     user_op_hash=ex.get("user_op_hash"),
                     tx_hash=ex.get("tx_hash"),
-                    position_id=str(ex["position_id"]) if ex.get("position_id") is not None else None,
+                    position_id=ex_pid,
                     response=ex,
                     error=ex.get("error"),
                 )
                 if intent["action"] == "open_taker" and st == "succeeded":
-                    self._ensure_position_from_execution(intent, ex)
+                    matched_pos = next(
+                        (p for p in exch_positions if ex_pid and self._position_matches_account(p, ex_pid)),
+                        None,
+                    )
+                    if self.store.get_open_position("live") is None:
+                        self._recover_open_position(intent, ex, matched_pos)
                 elif intent["action"] == "close" and st == "succeeded":
                     pos = self.store.get_open_position("live")
-                    if pos and pos["close_idempotency_key"] == ikey:
+                    if pos and (pos["close_idempotency_key"] == ikey or str(pos["position_id"]) == str(intent["position_id"])):
                         self._finalize_closed_live_position(pos, ex, close_reason="reconciled_close")
                 elif st in ("pending", "unknown"):
                     self.log.warning("Intent %s still %s on exchange; blocking new opens", ikey, st)
                     return False
             else:
-                # Not found in executions yet. If it was only 'created' before network send, mark failed;
-                # if 'submitted'/'unknown', check open positions before deciding.
                 if intent["status"] == "created":
                     self.store.update_intent(ikey, status="failed", error="never_sent_before_restart")
+                elif intent["action"] == "open_taker" and intent["position_id"]:
+                    # Strict recovery by already-known position_id + account + contract only.
+                    matched_pos = next(
+                        (p for p in exch_positions if self._position_matches_account(p, str(intent["position_id"]))),
+                        None,
+                    )
+                    if matched_pos is not None and self.store.get_open_position("live") is None:
+                        self._recover_open_position(intent, None, matched_pos)
                 else:
                     self.log.warning(
-                        "Intent %s (%s) not found in /trade/executions; checking positions",
+                        "Intent %s (%s) not yet visible in /trade/executions; refusing loose claim and blocking new opens",
                         ikey,
                         intent["status"],
                     )
-                    # Let position check below detect if it actually opened.
 
-        # 2. Check open positions on exchange.
-        exch_positions = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
+        # 2. Reconcile any pending_settlement positions against full closed history.
+        for ppos in self.store.get_pending_settlement_positions("live"):
+            self._finalize_closed_live_position(ppos, None, close_reason=ppos["close_reason"] or "reconciled_settlement")
+
+        # 3. Check open positions on exchange vs local state.
         local_pos = self.store.get_open_position("live")
+        if not open_complete:
+            if local_pos is not None and local_pos["status"] != "verifying":
+                self.store.mark_position_status(local_pos["id"], "verifying")
+            self.log.warning("Open positions pagination incomplete; preserving state and blocking new opens")
+            return False
 
         if local_pos is None and exch_positions:
-            # Check if an unresolved open intent actually succeeded on chain!
-            for intent in self.store.unresolved_intents("live"):
-                if intent["action"] == "open_taker" and len(exch_positions) == 1:
-                    ep = exch_positions[0]
-                    req = json.loads(intent["request_json"])
-                    if bool(ep.get("is_long")) == bool(req.get("is_long")):
-                        self.log.warning(
-                            "Recovered open position id=%s from timed-out intent %s",
-                            ep.get("id"),
-                            intent["idempotency_key"],
-                        )
-                        self.store.update_intent(
-                            intent["idempotency_key"],
-                            status="succeeded",
-                            position_id=str(ep.get("id")),
-                        )
-                        opened = int(ep.get("open_timestamp") or (intent["created_ms"] // 1000)) * 1000
-                        self.store.create_position(
-                            mode="live",
-                            position_id=str(ep.get("id")),
-                            open_idempotency_key=intent["idempotency_key"],
-                            signal_id=intent["signal_id"],
-                            event_id=None,
-                            is_long=bool(ep.get("is_long")),
-                            margin=parse_float(ep.get("margin")) or float(req["margin"]),
-                            leverage=float(req["leverage"]),
-                            perp_delta=parse_float(ep.get("perp_delta")),
-                            entry_price=decode_x96_price(ep.get("avg_entry_amm_price_x96")),
-                            open_tx_hash=intent["tx_hash"],
-                            opened_ms=opened,
-                            deadline_ms=opened + self.args.hold_sec * 1000,
-                            est_fee_usdc=None,
-                            open_raw=ep,
-                        )
-                        return False  # Position is now tracked; manage exit, don't open new.
-
+            # Never auto-claim an untracked/manual position merely because direction matches!
             ids = [str(p.get("id")) for p in exch_positions]
             self.halted_reason = f"unknown_open_positions:{','.join(ids)}"
             self.log.error(
-                "HALT: Found %d untracked open MAGNETO position(s): %s. "
-                "Refusing new opens. Use --close-position <id> to close manually.",
+                "HALT: Found %d untracked/manual open MAGNETO position(s): %s. "
+                "Will NOT auto-claim or auto-close. Refusing new opens.",
                 len(exch_positions),
                 ids,
             )
@@ -1538,100 +2030,127 @@ class MagnetoTrader:
 
         if local_pos is not None:
             pid = local_pos["position_id"]
-            match = next((p for p in exch_positions if str(p.get("id")) == str(pid)), None)
-            if match is None:
-                # Position is no longer open on exchange (closed or liquidated).
-                closed_resp = self.api.get_positions(perp_address=self.address, is_open=False, limit=20)
-                closed_match = next(
-                    (p for p in (closed_resp.get("items") or []) if str(p.get("id")) == str(pid)),
-                    None,
-                )
-                reason = "liquidated" if (closed_match and closed_match.get("was_liquidated")) else "closed_on_exchange"
-                pnl = parse_float(closed_match.get("unrealized_pnl")) if closed_match else None
-                self.store.mark_position_closed(
-                    local_pos["id"],
-                    close_reason=reason,
-                    exit_price=parse_float(closed_match.get("spot_price")) if closed_match else None,
-                    close_tx_hash=None,
-                    realized_pnl_usdc=pnl,
-                    close_raw=closed_match,
-                )
-                self.log.warning("Tracked position %s is no longer open on exchange (%s)", pid, reason)
-                return True
-            # Still open -> do not open a second position.
-            return False
+            match = next((p for p in exch_positions if self._position_matches_account(p, pid)), None)
+            if match is not None:
+                if local_pos["status"] == "verifying":
+                    self.store.mark_position_status(local_pos["id"], "open")
+                    self.log.info("Position %s confirmed still open on exchange; restored to open state", pid)
+                return False
 
-        if self.store.unresolved_intents("live"):
-            self.log.warning("Unresolved live intents remain; blocking new opens")
+            # Not found in open list: check FULL paginated closed history for explicit closure evidence!
+            try:
+                closed_items, closed_complete = self.api.get_all_positions(perp_address=self.address, is_open=False)
+            except ApiError as exc:
+                self.store.mark_position_status(local_pos["id"], "verifying")
+                self.log.warning("Failed to query closed history for pos %s: %s (retaining management)", pid, exc)
+                return False
+
+            closed_match = next(
+                (p for p in closed_items if self._position_matches_account(p, pid) and self._has_explicit_close_evidence(p)),
+                None,
+            )
+            if closed_match is None:
+                # Indexer lag or empty response: DO NOT mark closed! Keep management & deadline intact!
+                if local_pos["status"] != "verifying":
+                    self.store.mark_position_status(local_pos["id"], "verifying")
+                self.log.warning(
+                    "Position %s missing from open & closed pages (closed_complete=%s); "
+                    "entering verifying state and blocking new opens",
+                    pid,
+                    closed_complete,
+                )
+                return False
+
+            reason = "liquidated" if closed_match.get("was_liquidated") else "closed_on_exchange"
+            self._finalize_closed_live_position(local_pos, None, close_reason=reason, closed_pos=closed_match)
+            # Only allow new opens if settlement is confirmed and no other blockers exist.
+            return self.store.get_open_position("live") is None and not self.store.get_pending_settlement_positions("live")
+
+        if self.store.unresolved_intents("live") or self.store.get_pending_settlement_positions("live"):
+            self.log.warning("Unresolved intents or pending settlements remain; blocking new opens")
             return False
 
         return self.halted_reason is None
 
-    def _ensure_position_from_execution(self, intent: sqlite3.Row, ex: dict[str, Any]) -> None:
-        if self.store.get_open_position("live") is not None:
-            return
-        req = json.loads(intent["request_json"])
-        pid = str(ex["position_id"]) if ex.get("position_id") is not None else None
-        opened = intent["created_ms"]
-        self.store.create_position(
-            mode="live",
-            position_id=pid,
-            open_idempotency_key=intent["idempotency_key"],
-            signal_id=intent["signal_id"],
-            event_id=None,
-            is_long=bool(req["is_long"]),
-            margin=float(req["margin"]),
-            leverage=float(req["leverage"]),
-            perp_delta=None,
-            entry_price=None,
-            open_tx_hash=ex.get("tx_hash"),
-            opened_ms=opened,
-            deadline_ms=opened + self.args.hold_sec * 1000,
-            est_fee_usdc=None,
-            open_raw=ex,
-        )
-        self.log.warning("Recovered open position id=%s from execution %s", pid, ex.get("id"))
-
     def _finalize_closed_live_position(
-        self, pos: sqlite3.Row, ex: dict[str, Any] | None, close_reason: str
+        self,
+        pos: sqlite3.Row,
+        ex: dict[str, Any] | None,
+        close_reason: str,
+        closed_pos: dict[str, Any] | None = None,
     ) -> None:
         assert self.api is not None
         pid = pos["position_id"]
-        # Verify position is cleared on exchange.
-        exch_open = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
-        if any(str(p.get("id")) == str(pid) for p in exch_open):
-            self.log.error("Position %s still appears open after close execution!", pid)
+        if closed_pos is None:
+            try:
+                exch_open, open_complete = self.api.get_all_positions(perp_address=self.address, is_open=True)
+            except ApiError as exc:
+                self.store.mark_position_status(pos["id"], "verifying")
+                self.log.warning("Could not verify open positions after close for %s: %s", pid, exc)
+                return
+            if any(self._position_matches_account(p, pid) for p in exch_open):
+                self.log.error("Position %s still appears open after close execution!", pid)
+                return
+            if not open_complete:
+                self.store.mark_position_status(pos["id"], "verifying")
+                return
+            try:
+                closed_items, _ = self.api.get_all_positions(perp_address=self.address, is_open=False)
+            except ApiError as exc:
+                self.store.mark_position_status(pos["id"], "verifying")
+                self.log.warning("Could not fetch closed history for %s: %s", pid, exc)
+                return
+            closed_pos = next(
+                (p for p in closed_items if self._position_matches_account(p, pid) and self._has_explicit_close_evidence(p)),
+                None,
+            )
+
+        if closed_pos is None:
+            # Even if close execution returned succeeded, without closed-position evidence keep verifying!
+            self.store.mark_position_status(pos["id"], "verifying")
+            self.log.warning("Close for pos %s not yet reflected in closed history; staying in verifying state", pid)
             return
-        closed_resp = self.api.get_positions(perp_address=self.address, is_open=False, limit=20)
-        closed_pos = next(
-            (p for p in (closed_resp.get("items") or []) if str(p.get("id")) == str(pid)),
-            None,
-        )
-        exit_price = parse_float(closed_pos.get("spot_price")) if closed_pos else None
-        pnl = None
-        if closed_pos:
-            eff = parse_float(closed_pos.get("effective_margin"))
-            m = parse_float(closed_pos.get("margin"))
-            if eff is not None and m is not None:
-                pnl = eff - m
-            elif parse_float(closed_pos.get("unrealized_pnl")) is not None:
-                pnl = parse_float(closed_pos.get("unrealized_pnl"))
+
+        if closed_pos.get("was_liquidated"):
+            close_reason = "liquidated"
+
+        sett = self._extract_settlement(closed_pos, ex)
+        exit_price = parse_float(closed_pos.get("spot_price"))
+        exec_id = parse_int(ex.get("id")) if isinstance(ex, dict) else None
+        skey = f"pos:{pid}:close"
+
         self.store.mark_position_closed(
             pos["id"],
             close_reason=close_reason,
             exit_price=exit_price,
-            close_tx_hash=ex.get("tx_hash") if ex else None,
-            realized_pnl_usdc=pnl,
+            close_tx_hash=ex.get("tx_hash") if isinstance(ex, dict) else None,
+            realized_pnl_usdc=sett["realized_pnl_usdc"],
+            est_pnl_usdc=sett["est_pnl_usdc"],
+            settled_ms=sett["settled_ms"],
+            settlement_confirmed=sett["confirmed"],
+            settlement_key=skey,
+            execution_id=exec_id,
+            fee_usdc=sett["fee_usdc"],
+            funding_usdc=sett["funding_usdc"],
             close_raw={"execution": ex, "position": closed_pos},
         )
-        self.log.info(
-            "CLOSED LIVE position id=%s reason=%s tx=%s exit_price=%s pnl_usdc=%s",
-            pid,
-            close_reason,
-            ex.get("tx_hash") if ex else None,
-            exit_price,
-            pnl,
-        )
+        if sett["confirmed"]:
+            self.log.info(
+                "CLOSED LIVE position id=%s reason=%s tx=%s exit_price=%s realized_pnl=%s (est=%s)",
+                pid,
+                close_reason,
+                ex.get("tx_hash") if isinstance(ex, dict) else None,
+                exit_price,
+                sett["realized_pnl_usdc"],
+                sett["est_pnl_usdc"],
+            )
+        else:
+            self.log.warning(
+                "PENDING SETTLEMENT position id=%s reason=%s (closed confirmed, realized_pnl missing; est=%s). Blocking new opens until settled.",
+                pid,
+                close_reason,
+                sett["est_pnl_usdc"],
+            )
 
     # -- Open & Close Execution --------------------------------------------
 
@@ -1888,7 +2407,19 @@ class MagnetoTrader:
         if not self.reconcile_live():
             self.log.error("LIVE aborted before send: reconciliation blocked new open")
             return
+        # P1-3: Re-verify quote TTL, signal freshness, and budget right before sending.
+        if (now_ms() - quote_t) > self.args.quote_ttl_ms:
+            self.log.warning("LIVE aborted before send: quote expired after reconcile")
+            return
+        if (now_ms() - obs.seen_ms) > self.args.max_lag_ms:
+            self.log.warning("LIVE aborted before send: signal became stale")
+            return
+        if self._effective_margin_for_daily_budget(eff_margin) is None:
+            self.log.warning("LIVE aborted before send: daily budget/loss limit reached")
+            return
 
+        opened_est = now_ms()
+        planned_deadline = max(obs.seen_ms + self.args.hold_sec * 1000, opened_est + 5000)
         ikey = f"mag-open-{signal_id}-{uuid.uuid4().hex[:12]}"
         req_payload = {
             "perp_address": self.address,
@@ -1906,6 +2437,10 @@ class MagnetoTrader:
             position_id=None,
             perp_address=self.address,
             request_payload=req_payload,
+            strategy="noaa",
+            slot_id=obs.event_id,
+            deadline_ms=planned_deadline,
+            trading_address=self._account_key(),
         )
         self.store.update_intent(ikey, status="submitted")
 
@@ -1919,8 +2454,8 @@ class MagnetoTrader:
                 ikey,
             )
         except ApiError as exc:
-            if exc.status in (0, 504):
-                # Network timeout or 504 outcome unknown: NEVER resend with a new key!
+            if is_uncertain_order_error(exc):
+                # Uncertain 5xx / timeout / truncated JSON: NEVER resend with a new key!
                 self.store.update_intent(ikey, status="unknown", error=str(exc))
                 self.log.error(
                     "LIVE open outcome UNKNOWN (%s) for key=%s. Reconciling before any further action.",
@@ -2047,17 +2582,24 @@ class MagnetoTrader:
 
         exch_pos = None
         try:
-            items = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
-            exch_pos = next((p for p in items if str(p.get("id")) == str(pid)), None)
-            if exch_pos is None:
+            items, open_complete = self.api.get_all_positions(perp_address=self.address, is_open=True)
+            exch_pos = next((p for p in items if self._position_matches_account(p, pid)), None)
+            if exch_pos is not None:
+                if pos["status"] == "verifying":
+                    self.store.mark_position_status(pos["id"], "open")
+                eff = parse_float(exch_pos.get("effective_margin"))
+                margin = parse_float(exch_pos.get("margin")) or pos["margin"]
+                upnl = parse_float(exch_pos.get("unrealized_pnl"))
+                loss_metric = (eff - margin) if eff is not None else upnl
+                if loss_metric is not None and loss_metric <= -self.args.max_loss_usdc:
+                    reason = f"stop_loss:{loss_metric:.4f}"
+            elif open_complete:
+                # Check closed history before concluding position is closed (P0-1).
                 self._finalize_closed_live_position(pos, None, close_reason="closed_externally")
-                return
-            eff = parse_float(exch_pos.get("effective_margin"))
-            margin = parse_float(exch_pos.get("margin")) or pos["margin"]
-            upnl = parse_float(exch_pos.get("unrealized_pnl"))
-            loss_metric = (eff - margin) if eff is not None else upnl
-            if loss_metric is not None and loss_metric <= -self.args.max_loss_usdc:
-                reason = f"stop_loss:{loss_metric:.4f}"
+                if self.store.get_open_position("live") is None:
+                    return
+            else:
+                self.store.mark_position_status(pos["id"], "verifying")
         except ApiError as exc:
             self.log.warning("Position poll failed while holding %s: %s", pid, exc)
 
@@ -2112,7 +2654,7 @@ class MagnetoTrader:
         try:
             ex = self.api.close_position(self.address, pid, self.args.close_slippage_pct, ikey)
         except ApiError as exc:
-            if exc.status in (0, 504):
+            if is_uncertain_order_error(exc):
                 self.store.update_intent(ikey, status="unknown", error=str(exc))
                 self.halted_reason = f"close_unknown:{pid}"
                 self.log.error(
@@ -2188,7 +2730,7 @@ class MagnetoTrader:
         try:
             ex = self.api.close_position(self.address, position_id, self.args.close_slippage_pct, ikey)
         except ApiError as exc:
-            st = "unknown" if exc.status in (0, 504) else "failed"
+            st = "unknown" if is_uncertain_order_error(exc) else "failed"
             self.store.update_intent(ikey, status=st, error=str(exc), response=exc.body)
             self.log.error("Manual close %s: %s", st, exc)
             return 1
@@ -2246,9 +2788,11 @@ class MagnetoTrader:
         if would_revert:
             rv = would_revert.get("code") if isinstance(would_revert, dict) else str(would_revert)
             return False, f"would_revert:{rv}", impact_bp, max_notional
-        if sim is not None and sim != "ok":
-            return False, f"simulation_{sim}", impact_bp, max_notional
-        if impact_bp is not None and impact_bp > self.args.max_exit_impact_bp:
+        if sim != "ok":
+            return False, f"simulation_{sim or 'missing'}", impact_bp, max_notional
+        if fill_price is None or fill_price <= 0 or impact_bp is None or not math.isfinite(impact_bp):
+            return False, "missing_exit_fill_price", impact_bp, max_notional
+        if impact_bp > self.args.max_exit_impact_bp:
             return False, f"impact_too_high:{impact_bp:.2f}bp>{self.args.max_exit_impact_bp:.2f}bp", impact_bp, max_notional
         return True, "ok", impact_bp, max_notional
 
@@ -2376,7 +2920,7 @@ class MagnetoTrader:
             try:
                 ex = self.api.close_position(self.address, pid, self.args.close_slippage_pct, ikey)
             except ApiError as exc:
-                st = "unknown" if exc.status in (0, 504) else "failed"
+                st = "unknown" if is_uncertain_order_error(exc) else "failed"
                 self.store.update_intent(ikey, status=st, error=str(exc), response=exc.body)
                 self.log.warning("Reduce CLOSE %s for pos=%s: %s (will re-check)", st, pid, exc)
                 return ("halted", 0) if st == "unknown" else ("waiting", self.args.reduce_check_sec)
@@ -2431,7 +2975,7 @@ class MagnetoTrader:
         try:
             ex = self.api.adjust_position(self.address, pid, adjust_delta, self.args.close_slippage_pct, ikey)
         except ApiError as exc:
-            st = "unknown" if exc.status in (0, 504) else "failed"
+            st = "unknown" if is_uncertain_order_error(exc) else "failed"
             self.store.update_intent(ikey, status=st, error=str(exc), response=exc.body)
             self.log.warning("Reduce SLICE %s for pos=%s: %s", st, pid, exc)
             if st == "unknown":
@@ -2448,6 +2992,23 @@ class MagnetoTrader:
             error=ex.get("error"),
         )
         if ex.get("status") == "succeeded":
+            sett = self._extract_settlement(None, ex)
+            exec_id = parse_int(ex.get("id"))
+            if sett["confirmed"] and exec_id is not None:
+                self.store.record_settlement(
+                    settlement_key=f"exec:{exec_id}",
+                    mode="live",
+                    position_id=pid,
+                    execution_id=exec_id,
+                    action="adjust_taker",
+                    settled_ms=sett["settled_ms"],
+                    realized_pnl_usdc=sett["realized_pnl_usdc"],
+                    fee_usdc=sett["fee_usdc"],
+                    funding_usdc=sett["funding_usdc"],
+                    is_confirmed=True,
+                    source="reduce_slice",
+                    raw=ex,
+                )
             self.log.info("Reduce SLICE SUCCEEDED pos=%s tx=%s; next slice in %ds", pid, ex.get("tx_hash"), self.args.reduce_interval_sec)
             return "reduced", self.args.reduce_interval_sec
         self.log.warning("Reduce SLICE status=%s err=%s; retrying after %ds", ex.get("status"), ex.get("error"), self.args.reduce_check_sec)
@@ -2595,6 +3156,7 @@ class MagnetoTrader:
             )
             if not self.confirm_fn(prompt):
                 self.log.info("LIVE cycle order cancelled by user for %s.", cw.slot_id)
+                self.store.consume_slot(self._account_key(), "live", self.address, cw.slot_id, "cancelled")
                 self.store.mark_event_processed(cw.slot_id, now_ms(), now_ms(), "cancelled", "user_cancelled")
                 return False
 
@@ -2605,6 +3167,30 @@ class MagnetoTrader:
 
         if not self.reconcile_live():
             self.log.error("LIVE cycle aborted before send: reconciliation blocked new open")
+            return False
+
+        # P1-3: Final re-check of quote TTL, window validity, and daily budget after reconcile!
+        now_send = now_ms()
+        if (now_send - quote_t) > self.args.quote_ttl_ms:
+            self.log.warning("LIVE cycle aborted before send: quote expired after reconcile")
+            return False
+        cw_now = evaluate_cycle_window(
+            now_send,
+            short_start_bjt=self.args.short_start_bjt,
+            short_end_bjt=self.args.short_end_bjt,
+            long_start_bjt=self.args.long_start_bjt,
+            long_end_bjt=self.args.long_end_bjt,
+            cycle_sides=self.args.cycle_sides,
+            max_entry_delay_min=self.args.max_entry_delay_min,
+        )
+        if cw_now is None or cw_now.slot_id != cw.slot_id:
+            self.log.warning("LIVE cycle aborted before send: exited active window (%s)", cw.slot_id)
+            return False
+        if self._effective_margin_for_daily_budget(eff_margin) is None:
+            self.log.warning("LIVE cycle aborted before send: daily budget/loss limit reached")
+            return False
+        if self.store.is_slot_consumed(self._account_key(), "live", self.address, cw.slot_id):
+            self.log.warning("LIVE cycle aborted before send: slot %s already consumed", cw.slot_id)
             return False
 
         ikey = f"mag-cycle-{cw.slot_id}-{uuid.uuid4().hex[:10]}"
@@ -2623,6 +3209,10 @@ class MagnetoTrader:
             position_id=None,
             perp_address=self.address,
             request_payload=req_payload,
+            strategy="cycle",
+            slot_id=cw.slot_id,
+            deadline_ms=cw.deadline_ms,
+            trading_address=self._account_key(),
         )
         self.store.update_intent(ikey, status="submitted")
 
@@ -2631,7 +3221,7 @@ class MagnetoTrader:
                 self.address, is_long, eff_margin, self.args.leverage, self.args.slippage_pct, ikey
             )
         except ApiError as exc:
-            if exc.status in (0, 504):
+            if is_uncertain_order_error(exc):
                 self.store.update_intent(ikey, status="unknown", error=str(exc))
                 self.log.error("LIVE cycle open outcome UNKNOWN (%s) key=%s. Reconciling.", exc, ikey)
                 self.reconcile_live()
@@ -2660,12 +3250,12 @@ class MagnetoTrader:
 
         exch_pos = None
         for _ in range(3):
-            items = (self.api.get_positions(perp_address=self.address, is_open=True).get("items")) or []
+            try:
+                items, _ = self.api.get_all_positions(perp_address=self.address, is_open=True)
+            except ApiError:
+                items = []
             if pid:
-                exch_pos = next((p for p in items if str(p.get("id")) == pid), None)
-            elif len(items) == 1:
-                exch_pos = items[0]
-                pid = str(exch_pos.get("id"))
+                exch_pos = next((p for p in items if self._position_matches_account(p, pid)), None)
             if exch_pos:
                 break
             time.sleep(1.0)
@@ -2679,6 +3269,8 @@ class MagnetoTrader:
             open_idempotency_key=ikey,
             signal_id=None,
             event_id=cw.slot_id,
+            strategy="cycle",
+            trading_address=self._account_key(),
             is_long=is_long,
             margin=eff_margin,
             leverage=self.args.leverage,
@@ -2690,6 +3282,7 @@ class MagnetoTrader:
             est_fee_usdc=(qa.opening_fee_usdc or 0.0) * 2.0,
             open_raw={"slot_id": cw.slot_id, "execution": ex, "position": exch_pos},
         )
+        self.store.consume_slot(self._account_key(), "live", self.address, cw.slot_id, "opened")
         self.session_trades += 1
         self.log.info(
             "LIVE CYCLE OPENED %s slot=%s pos_id=%s tx=%s entry=%s deadline=%s",
@@ -2724,8 +3317,16 @@ class MagnetoTrader:
             self.log.error("Trading halted (%s); waiting/exiting.", self.halted_reason)
             return False
 
-        # Daily loss limit & daily exposure target check.
+        # Daily loss limit, unconfirmed settlements & daily exposure target check.
         day = self.store.daily_stats(self.mode)
+        if day.get("unconfirmed_settlements", 0) > 0:
+            self.log.warning(
+                "Blocking new opens: %d unconfirmed settlement(s) pending reconciliation.",
+                day["unconfirmed_settlements"],
+            )
+            if self.mode == "live":
+                self.reconcile_live()
+            return True
         if day["realized_pnl_usdc"] <= -self.args.daily_loss_limit:
             self.halted_reason = f"daily_loss_limit:{day['realized_pnl_usdc']:.4f}"
             self.log.error("Daily loss limit reached (%.4f <= -%.2f); stopping.", day["realized_pnl_usdc"], self.args.daily_loss_limit)
@@ -2751,8 +3352,9 @@ class MagnetoTrader:
                 long_start_bjt=self.args.long_start_bjt,
                 long_end_bjt=self.args.long_end_bjt,
                 cycle_sides=self.args.cycle_sides,
+                max_entry_delay_min=self.args.max_entry_delay_min,
             )
-            if cw is None or self.store.is_event_processed(cw.slot_id):
+            if cw is None or self.store.is_slot_consumed(self._account_key(), self.mode, self.address, cw.slot_id):
                 return True
             self.log.info(
                 "Cycle MATCH %s slot=%s bjt_hour=%02d deadline=%s",
@@ -2764,21 +3366,33 @@ class MagnetoTrader:
             if self.mode == "live":
                 opened = self._open_live_cycle(cw)
             else:
-                tick = self.reader.latest_tick() if self.reader.db_path.exists() else None
+                try:
+                    tick = self.reader.latest_tick() if self.reader.db_path.exists() else None
+                except (sqlite3.Error, OSError):
+                    tick = None
                 spot = tick.spot if tick else 100.0
                 opened = self._open_sim_cycle(cw, spot)
             if opened:
+                self.store.consume_slot(self._account_key(), self.mode, self.address, cw.slot_id, "opened")
                 self.store.mark_event_processed(cw.slot_id, now_t, now_t, "accepted", "cycle_opened")
             return True
 
-        # Strategy 2 (legacy): NOAA lead + basis + funding filter.
+        # Strategy 2 (legacy): NOAA lead + basis + funding filter (DB errors block new opens only).
         now_t = now_ms()
-        last_ok_poll = self.reader.latest_ok_poll_ms()
+        try:
+            last_ok_poll = self.reader.latest_ok_poll_ms()
+        except (sqlite3.Error, OSError) as exc:
+            self.log.warning("Recorder DB read failed (blocking new NOAA opens): %s", exc)
+            return True
         if last_ok_poll is None or (now_t - last_ok_poll) > self.args.max_poll_age_ms:
             self.log.debug("Upstream NOAA poll stale or missing (last_ok=%s)", last_ok_poll)
             return True
 
-        batches = self.reader.new_noaa_batches(self.last_seen_ms)
+        try:
+            batches = self.reader.new_noaa_batches(self.last_seen_ms)
+        except (sqlite3.Error, OSError) as exc:
+            self.log.warning("Recorder DB batch read failed: %s", exc)
+            return True
         for obs in batches:
             self.last_seen_ms = max(self.last_seen_ms, obs.seen_ms)
             self.store.set_meta("last_seen_ms", str(self.last_seen_ms))
@@ -2840,9 +3454,12 @@ class MagnetoTrader:
         return True
 
     def run_loop(self) -> int:
-        if self.args.strategy == "noaa" and not self.reader.db_path.exists():
+        has_open = self.store.get_open_position(self.mode) is not None
+        if self.args.strategy == "noaa" and not self.reader.db_path.exists() and not has_open:
             self.log.error("Recorder DB not found: %s", self.reader.db_path)
             return 1
+        if self.args.strategy == "noaa" and not self.reader.db_path.exists() and has_open:
+            self.log.warning("Recorder DB missing (%s), but an open position exists: continuing exit management only!", self.reader.db_path)
 
         if self.mode == "live":
             self.verify_market_and_account(require_trade_scope=True)
@@ -2912,6 +3529,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-end-bjt", type=int, default=10, help="Diurnal short close hour in Beijing Time (0-24, supports overnight wrap, default 10 = 10:00 BJT)")
     p.add_argument("--long-start-bjt", type=int, default=11, help="Diurnal long open hour in Beijing Time (0-23, default 11 = 11:00 BJT)")
     p.add_argument("--long-end-bjt", type=int, default=22, help="Diurnal long close hour in Beijing Time (0-24, default 22 = 22:00 BJT)")
+    p.add_argument("--max-entry-delay-min", type=int, default=0, help="Max minutes after cycle window start to allow new entry (0 = unlimited)")
     p.add_argument("--auto", action="store_true", help="Skip interactive YES prompt in --live mode (for unattended overnight runs)")
 
     p.add_argument("--threshold", type=float, default=0.5, help="NOAA minus index threshold in nT (noaa strategy only)")
